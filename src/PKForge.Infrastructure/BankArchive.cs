@@ -255,7 +255,8 @@ public static class BankArchive
         var extension = Path.GetExtension(fileName).ToLowerInvariant();
         return extension is ".pk" or ".pk1" or ".pk2" or ".pk3" or ".pk4"
             or ".pk5" or ".pk6" or ".pk7" or ".pk8" or ".pk9"
-            or ".pb7" or ".pb8" or ".pa8" or ".pa9" or ".sk2" or ".ck3" or ".xk3" or ".bk4" or ".rk4";
+            or ".pb7" or ".pb8" or ".pa8" or ".pa9" or ".sk2" or ".ck3" or ".xk3" or ".bk4" or ".rk4"
+            or ".pk3rr" or ".pk3ub" or ".pk3gsc";
     }
 
     /// <summary>Strips filesystem-hostile characters (SAF display names reject them too) and caps length.</summary>

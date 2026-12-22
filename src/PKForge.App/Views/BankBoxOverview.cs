@@ -70,7 +70,7 @@ public sealed class BankBoxOverview : IPadPagingHandler
         _sprites = sprites;
         _router = IPlatformApplication.Current?.Services.GetService<GamepadRouter>();
         _canvas = new SKCanvasView { EnableTouchEvents = true };
-        _canvas.PaintSurface += Paint;
+        _canvas.PaintSurface += PaintGuard.Wrap("BankBoxOverview.Paint", Paint);
         _canvas.Touch += Touch;
         _frame = new FrameInvalidator(_canvas);
         _pacer = new FramePacer(_frame);

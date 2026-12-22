@@ -24,6 +24,9 @@ public sealed class LegalizerService : ILegalizerService
         // Our AutoMod is source-built against the exact same Core revision, so the
         // NuGet-version mismatch gate does not apply.
         APILegality.EnableDevMode = true;
+        // Auto-Legality reads "Level: 50" as a VGC export and makes the Pokémon level 100: here the
+        // level asked (the wizard's, a random team's band, a pasted set's) is the level made.
+        APILegality.ForceLevel100for50 = false;
     }
 
     public GenerationOutcome Generate(ISaveEngineSession session, int box, int slot, GenerationRequest request)
@@ -32,12 +35,26 @@ public sealed class LegalizerService : ILegalizerService
             return unbound.GenerateInto(box, slot, request);
         if (session is RadicalRed.CfruEngineSession radicalRed)
             return radicalRed.GenerateInto(box, slot, request);
-        var text = BuildShowdownText(request, ((SaveEngineSession)session).SaveFile.Context);
-        return GenerateFromShowdown(session, box, slot, text, request.AllowUnsupportedSpecies);
+        if (session is not SaveEngineSession engine)
+            return new GenerationOutcome(false, "Pokémon cannot be generated into this save.");
+        var text = BuildShowdownText(request, engine.SaveFile.Context);
+        return GenerateFromShowdown(session, box, slot, text, request.AllowUnsupportedSpecies, OptionsFor(request));
     }
 
     public GenerationOutcome GenerateFromShowdown(ISaveEngineSession session, int box, int slot, string showdownText,
-        bool allowUnsupportedSpecies = false)
+        bool allowUnsupportedSpecies = false) =>
+        // A pasted set says its own IVs (Showdown's default is 31); the ribbons follow the setting.
+        GenerateFromShowdown(session, box, slot, showdownText, allowUnsupportedSpecies, OptionsFor(null) with { Ivs = GeneratedIvMode.Perfect });
+
+    /// <summary>What a generation asks beyond the set: the IV mode and whether ribbons are added.</summary>
+    internal readonly record struct GenerationOptions(GeneratedIvMode Ivs, bool AddRibbons);
+
+    private GenerationOptions OptionsFor(GenerationRequest? request) => new(
+        request?.Ivs ?? _ownershipSettings?.GeneratedIvs ?? GeneratedIvMode.Perfect,
+        request?.AddRibbons ?? _ownershipSettings?.AddRibbonsToGenerated ?? true);
+
+    private GenerationOutcome GenerateFromShowdown(ISaveEngineSession session, int box, int slot, string showdownText,
+        bool allowUnsupportedSpecies, GenerationOptions options)
     {
         if (session is Unbound.UnboundEngineSession unbound)
             return unbound.GenerateFromShowdownText(box, slot, showdownText);
@@ -47,7 +64,7 @@ public sealed class LegalizerService : ILegalizerService
             return new GenerationOutcome(false, "Unsupported session type.");
         var save = engineSession.SaveFile;
 
-        var set = new ShowdownSet(showdownText);
+        var set = ParseSet(showdownText, save);
         if (set.Species == 0)
             return new GenerationOutcome(false, "Could not read the set (no species).");
         // No ROM hack can extend a save format's species table; reject with the real
@@ -66,24 +83,40 @@ public sealed class LegalizerService : ILegalizerService
                     "Generated (HaX): this species is unsupported in this game; no guarantee it works.");
         }
 
-        var result = GenerateLegal(engineSession, set);
+        var result = GenerateLegal(engineSession, set, options, out var evsLowered, out var levelRaised);
         if (result.Status is not LegalizationResult.Regenerated)
             return new GenerationOutcome(false,
                 result.Status switch
                 {
-                    LegalizationResult.Timeout => "The legalizer timed out for this request.",
+                    LegalizationResult.Timeout => "This took too long and was stopped.",
                     LegalizationResult.VersionMismatch => "Engine version mismatch.",
                     _ => "No legal combination found for this request in this game.",
                 });
 
-        var created = ConvertForSave(save, result.Created);
+        var created = ConvertForSave(save, Refine(result.Created, options, out var ivsKept));
         var analysis = new LegalityAnalysis(created);
         var placed = PlaceGenerated(save, created, box, slot);
         if (placed is not null)
             return new GenerationOutcome(false, placed);
-        return new GenerationOutcome(true, analysis.Valid
+        return new GenerationOutcome(true, (analysis.Valid
             ? save.IsFromTrainer(created) ? "Generated - legal." : "Generated - legal (event OT)."
-            : "Generated (legality imperfect).");
+            : "Generated (legality imperfect).") + (levelRaised ? LevelRaisedNote : "") + (evsLowered ? EvsLoweredNote : "")
+            + (ivsKept ? IvsKeptNote : ""));
+    }
+
+    /// <summary>
+    /// Reads a Showdown set in the context of the game it is made for. PKHeX's parser reads
+    /// form, item and move names in the context of "the trainer loaded last" (a process-wide
+    /// value any Bank transfer changes): after a transfer into HeartGold, "Typhlosion-Hisui"
+    /// read as a Gen 4 name, lost its form and came out Johto.
+    /// </summary>
+    private static ShowdownSet ParseSet(string text, SaveFile save)
+    {
+        lock (TrainerGenerationLock)
+        {
+            RecentTrainerCache.SetRecentTrainer(save);
+            return new ShowdownSet(text);
+        }
     }
 
     /// <summary>Places a generated mon: boxes overwrite the slot; the party appends
@@ -94,13 +127,13 @@ public sealed class LegalizerService : ILegalizerService
         {
             if (save.PartyCount >= 6)
                 return "The party is full.";
-            // Surgical append: the PartyData setter would also dex-mark, bump records,
-            // and rewrite handler data for every party member.
-            save.SetPartySlotAtIndex(created, Math.Min(save.PartyCount, 5), EntityImportSettings.None);
+            // Surgical append: the PartyData setter would also bump records and rewrite
+            // handler data for every party member. Only the newcomer's Pokédex entry is set.
+            save.SetPartySlotAtIndex(created, Math.Min(save.PartyCount, 5), NewcomerImport.For(save, created));
         }
         else
         {
-            save.SetBoxSlotAtIndex(created, box, slot, EntityImportSettings.None);
+            save.SetBoxSlotAtIndex(created, box, slot, NewcomerImport.For(save, created));
         }
         return null;
     }
@@ -128,10 +161,13 @@ public sealed class LegalizerService : ILegalizerService
         return template;
     }
 
+    /// <summary>Why a ROM hack's Pokémon can't be legalized: PKHeX doesn't know the hack's rules.</summary>
+    private const string NoLegality = "Legality can't be checked on this ROM hack.";
+
     public GenerationOutcome LegalizeSlot(ISaveEngineSession session, int box, int slot)
     {
         if (session is not SaveEngineSession engineSession)
-            return new GenerationOutcome(false, "Unsupported session type.");
+            return new GenerationOutcome(false, NoLegality);
         var save = engineSession.SaveFile;
 
         // Box -1 is the party: it has its own accessors, and the box path would go out
@@ -172,7 +208,11 @@ public sealed class LegalizerService : ILegalizerService
     {
         var analysis = new LegalityAnalysis(current);
         if (current.IsEgg || current.WasEgg)
-            return save.Legalize(current.Clone(), analysis);
+        {
+            lock (TrainerGenerationLock)
+            using (new AutoModTrainerScope(save))
+                return save.Legalize(current.Clone(), analysis);
+        }
         if (RegenerateAtOrigin(save, current, analysis, shinyKind) is { } atOrigin)
             return atOrigin;
         // The analysis's best match for a broken caught Pokémon is often an egg (eggs fit any
@@ -181,6 +221,7 @@ public sealed class LegalizerService : ILegalizerService
 
         PKM repaired;
         lock (TrainerGenerationLock)
+        using (new AutoModTrainerScope(save))
         {
             var previous = EncounterMovesetGenerator.PriorityList;
             try
@@ -252,7 +293,7 @@ public sealed class LegalizerService : ILegalizerService
             made = TryKeep(made, pk => pk.Ball = current.Ball);
             if (current.CurrentLevel > made.CurrentLevel) made = TryKeep(made, pk => { pk.CurrentLevel = current.CurrentLevel; pk.ResetPartyStats(); });
             if (moves.Length > 0) made = TryKeep(made, pk => { pk.SetMoves(moves); pk.HealPP(); });
-            if (current.IsNicknamed) made = TryKeep(made, pk => { pk.IsNicknamed = true; pk.Nickname = current.Nickname; });
+            if (current.IsNicknamed) made = TryKeep(made, pk => pk.SetNickname(current.Nickname));
             return made;
         }
         return null;
@@ -292,7 +333,7 @@ public sealed class LegalizerService : ILegalizerService
         Action<int, int>? onProgress = null, CancellationToken cancellationToken = default)
     {
         if (session is not SaveEngineSession engineSession)
-            return new GenerationOutcome(false, "Unsupported session type.");
+            return new GenerationOutcome(false, NoLegality);
         var save = engineSession.SaveFile;
 
         var repaired = 0;
@@ -333,27 +374,49 @@ public sealed class LegalizerService : ILegalizerService
         };
     }
 
-    public GeneratedEntity? GenerateData(ISaveEngineSession session, GenerationRequest request) =>
-        GenerateDataFromShowdown(session, BuildShowdownText(request, ((SaveEngineSession)session).SaveFile.Context),
-            request.AllowUnsupportedSpecies);
+    public GeneratedEntity? GenerateData(ISaveEngineSession session, GenerationRequest request)
+    {
+        return session is SaveEngineSession engine
+            ? GenerateDataFromShowdown(engine, BuildShowdownText(request, engine.SaveFile.Context), request.AllowUnsupportedSpecies, OptionsFor(request))
+            : null;
+    }
 
     public GeneratedEntity? GenerateDataFromShowdown(ISaveEngineSession session, string showdownText,
         bool allowUnsupportedSpecies = false)
     {
-        if (session is not SaveEngineSession engineSession) return null;
-        var save = engineSession.SaveFile;
+        return session is SaveEngineSession engine
+            ? GenerateDataFromShowdown(engine, showdownText, allowUnsupportedSpecies, OptionsFor(null) with { Ivs = GeneratedIvMode.Perfect })
+            : null;
+    }
 
-        var set = new ShowdownSet(showdownText);
+    private GeneratedEntity? GenerateDataFromShowdown(SaveEngineSession engineSession, string showdownText,
+        bool allowUnsupportedSpecies, GenerationOptions options)
+    {
+        var set = ParseSet(showdownText, engineSession.SaveFile);
         if (set.Species == 0) return null;
+
+        // A blank "generation" session (the Bank's "create for which era?") stands for every
+        // game of that generation: a form its main game lacks is made in the one that has it
+        // (Gen 8 opens as Sword/Shield; Hisuian forms only exist in Legends: Arceus).
+        SaveEngineSession? routed = null;
+        if (engineSession.BlankGeneration is { } generation
+            && SaveEngine.BlankGameFor(generation, set.Species, set.Form) is { } game)
+            routed = new SaveEngineSession(BlankSaveFile.Get(game, "PKForge", LanguageID.English), null);
+        using var routedScope = routed;
+        var target = routed ?? engineSession;
+        var save = target.SaveFile;
+        if (routed is not null)
+            set = ParseSet(showdownText, save); // items and moves read in the game it is made for
+
         if (set.Species > save.MaxSpeciesID)
         {
             if (!allowUnsupportedSpecies) return null;
             return BuildGeneratedEntity(BuildUnsupportedMon(save, set));
         }
-        var result = GenerateLegal(engineSession, set);
+        var result = GenerateLegal(target, set, options, out _, out _);
         if (result.Status is not LegalizationResult.Regenerated) return null;
 
-        var created = ConvertForSave(save, result.Created);
+        var created = ConvertForSave(save, Refine(result.Created, options, out _));
         return BuildGeneratedEntity(created);
     }
 
@@ -385,13 +448,13 @@ public sealed class LegalizerService : ILegalizerService
                     : new GenerationOutcome(false, "No empty PC slots.");
 
             var name = _strings.specieslist[Math.Clamp(id, 1, _strings.specieslist.Length - 1)];
-            var outcome = GenerateFromShowdown(session, slot.Value.Box, slot.Value.Slot, name);
+            var outcome = GenerateFromShowdown(session, slot.Value.Box, slot.Value.Slot, name, false, OptionsFor(null));
             if (outcome.Success) placed++;
             onProgress?.Invoke(placed, species.Count);
         }
         return placed > 0
             ? new GenerationOutcome(true, $"Generated {placed} legal Pokémon into empty slots.")
-            : new GenerationOutcome(false, "The legalizer could not generate any of those species in this game.");
+            : new GenerationOutcome(false, "PKForge could not make any of those species in this game.");
     }
 
     /// <summary>Mass egg factory in the spirit of CDNRae's PKHeX bulk egg generator:
@@ -406,38 +469,36 @@ public sealed class LegalizerService : ILegalizerService
             return new GenerationOutcome(false, "Eggs are only supported from Gen 3 onward here.");
 
         var placed = 0;
+        var lines = new HashSet<(ushort, byte)>();
         foreach (var id in species)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            // An evolved species hatches as its line's first stage: one egg per line.
+            var (baseSpecies, baseForm) = EvolutionTree.GetEvolutionTree(save.Context).GetBaseSpeciesForm((ushort)Math.Clamp(id, 1, ushort.MaxValue), 0);
+            if (!lines.Add((baseSpecies, baseForm)))
+                continue;
             var slot = FindEmptySlot(save);
             if (slot is null)
                 return placed > 0
                     ? new GenerationOutcome(true, $"Generated {placed} eggs; storage is now full.")
                     : new GenerationOutcome(false, "No empty PC slots.");
 
-            var name = _strings.specieslist[Math.Clamp(id, 1, _strings.specieslist.Length - 1)];
-            var result = GenerateLegal(engineSession, new ShowdownSet(name));
-            if (result.Status is not LegalizationResult.Regenerated)
-                continue;
-            var egg = result.Created;
+            // A real egg, as the Day Care hands it over (the game's egg encounter, unhatched,
+            // with a full hatch counter), never a legalized level-100 Pokémon marked as an egg.
+            var criteria = EncounterCriteria.Unrestricted with
+            {
+                Shiny = options.Shiny ? Shiny.Always : Shiny.Random,
+            };
             if (options.MaxIv)
+                criteria = criteria with { IV_HP = 31, IV_ATK = 31, IV_DEF = 31, IV_SPA = 31, IV_SPD = 31, IV_SPE = 31 };
+            if (EggService.CreateEgg(save, baseSpecies, baseForm, criteria, out var kept) is not { } egg)
+                continue;
+            if (!kept)
             {
-                egg.SetIVs(0x7FFF_FFFF); // six 31s in the 30-bit packed representation
+                // The criteria could not be met by a generated egg: set them, as the factory always did.
+                if (options.MaxIv) egg.SetIVs(0x7FFF_FFFF);
+                if (options.Shiny && !egg.IsShiny) egg.SetShiny();
             }
-            if (options.Shiny && !egg.IsShiny)
-                egg.SetShiny();
-
-            egg.Nickname = "Egg";
-            egg.IsNicknamed = true;
-            egg.OriginalTrainerFriendship = (byte)EggStateLegality.GetMinimumEggHatchCycles(egg);
-            egg.MetLocation = 0;
-            if (save.Generation == 4)
-            {
-                egg.IsNicknamed = false;
-                egg.Version = save.Context.GetSingleGameVersion();
-                egg.EggLocation = 2000; // Daycare
-            }
-            egg.IsEgg = true;
             egg.RefreshChecksum();
             save.SetBoxSlotAtIndex(egg, slot.Value.Box, slot.Value.Slot, EntityImportSettings.None);
             placed++;
@@ -445,7 +506,7 @@ public sealed class LegalizerService : ILegalizerService
         }
         return placed > 0
             ? new GenerationOutcome(true, $"Generated {placed} eggs into empty slots.")
-            : new GenerationOutcome(false, "The legalizer could not generate any of those species in this game.");
+            : new GenerationOutcome(false, "PKForge could not make any of those species in this game.");
     }
 
     private static (int Box, int Slot)? FindEmptySlot(SaveFile save)
@@ -457,7 +518,91 @@ public sealed class LegalizerService : ILegalizerService
         return null;
     }
 
-    private APILegality.AsyncLegalizationResult GenerateLegal(SaveEngineSession session, ShowdownSet set)
+    /// <summary>
+    /// <see cref="GenerateLegal"/>, then, for a Gen 3/4 set Auto-Legality could not make legal,
+    /// one more try with each EV capped at 100. PKHeX checks Gen 3/4 EVs against the experience
+    /// gained since the catch (EffortExpLegality): a fresh low-level Pokémon can only hold what
+    /// vitamins give, 100 per stat. <paramref name="evsLowered"/> tells the caller to say so.
+    /// </summary>
+    private APILegality.AsyncLegalizationResult GenerateLegal(SaveEngineSession session, ShowdownSet set, GenerationOptions options,
+        out bool evsLowered, out bool levelRaised)
+    {
+        evsLowered = false;
+        var result = AtLevelAsked(session, set, options, out levelRaised);
+        if (result.Status is LegalizationResult.Regenerated || session.SaveFile.Generation is not (3 or 4)
+            || !set.EVs.Any(ev => ev > EffortValues.MaxVitamins34))
+            return result;
+
+        var requested = set.EVs.ToArray();
+        for (var i = 0; i < set.EVs.Length; i++)
+            set.EVs[i] = Math.Min(set.EVs[i], EffortValues.MaxVitamins34);
+        var capped = AtLevelAsked(session, set, options, out var cappedRaised);
+        if (capped.Status is LegalizationResult.Regenerated)
+        {
+            (evsLowered, levelRaised) = (true, cappedRaised);
+            return capped;
+        }
+        requested.CopyTo(set.EVs, 0);
+        return result;
+    }
+
+    /// <summary>
+    /// The level asked is the level made (see the constructor). Level 50 is the one exception kept
+    /// from before: when no encounter of the game allows it (Zacian is met at 70, Solgaleo at 55),
+    /// Auto-Legality's own reading of it, level 100, makes the Pokémon rather than nothing.
+    /// </summary>
+    private APILegality.AsyncLegalizationResult AtLevelAsked(SaveEngineSession session, ShowdownSet set, GenerationOptions options,
+        out bool levelRaised)
+    {
+        levelRaised = false;
+        var result = GenerateLegal(session, set, options);
+        if (result.Status is not LegalizationResult.Failed || set.Level != 50)
+            return result;
+        lock (TrainerGenerationLock)
+        {
+            APILegality.ForceLevel100for50 = true;
+            try
+            {
+                var raised = GenerateLegal(session, set, options);
+                if (raised.Status is not LegalizationResult.Regenerated) return result;
+                levelRaised = true;
+                return raised;
+            }
+            finally
+            {
+                APILegality.ForceLevel100for50 = false;
+            }
+        }
+    }
+
+    private const string LevelRaisedNote = " No encounter in this game allows level 50, so it is level 100.";
+    private const string EvsLoweredNote = " EVs lowered to 100 per stat: a Pokémon this new can only have vitamin EVs in Gen 3/4.";
+    private const string IvsKeptNote = " Its IVs stay as its encounter sets them.";
+
+    /// <summary>
+    /// The generator options applied to a legal result: ribbons the player did not want come
+    /// off (those its legality requires stay), then the IVs follow the chosen mode. Each step is
+    /// kept only if the Pokémon stays legal. <paramref name="ivsKept"/> says the encounter fixes
+    /// the IVs, so the mode could not apply.
+    /// </summary>
+    internal static PKM Refine(PKM created, GenerationOptions options, out bool ivsKept)
+    {
+        ivsKept = false;
+        if (!new LegalityAnalysis(created).Valid)
+            return created; // nothing legal to keep: leave Auto-Legality's result as it is
+        var pk = created;
+        if (!options.AddRibbons)
+        {
+            var stripped = pk.Clone();
+            SaveEngineSession.StripRibbons(stripped);
+            if (new LegalityAnalysis(stripped).Valid) pk = stripped;
+        }
+        if (options.Ivs != GeneratedIvMode.Perfect)
+            pk = GeneratedIvs.Apply(pk, options.Ivs, out ivsKept);
+        return pk;
+    }
+
+    private APILegality.AsyncLegalizationResult GenerateLegal(SaveEngineSession session, ShowdownSet set, GenerationOptions options)
     {
         lock (TrainerGenerationLock)
         {
@@ -473,7 +618,15 @@ public sealed class LegalizerService : ILegalizerService
             var previousPriority = APILegality.GameVersionPriority;
             var previousOrder = APILegality.PriorityOrder;
             var previousGroups = EncounterMovesetGenerator.PriorityList;
+            var previousRibbons = APILegality.SetAllLegalRibbons;
             var useOwner = _ownershipSettings?.UseCurrentTrainerForGeneration ?? true;
+            // PKHeX's converters read "the trainer loaded last", a process-wide value a Bank
+            // transfer leaves on whatever save it last wrote to (a HeartGold trainer made every
+            // Legends: Arceus encounter fail, and the Hisuian form came back Johto). While a
+            // Pokémon is made, that trainer is the game it is made for.
+            RecentTrainerCache.SetRecentTrainer(generationSave);
+            // "Generated Pokémon obey trainer: OFF" asks for Auto-Legality's own trainers.
+            using var trainer = useOwner ? new AutoModTrainerScope(generationSave) : default;
             try
             {
                 // Auto-Legality tries eggs first, and an egg fits any request (any PID, any
@@ -481,6 +634,8 @@ public sealed class LegalizerService : ILegalizerService
                 // looked for as a catch, a gift or a trade first; eggs only when nothing else fits.
                 EncounterMovesetGenerator.PriorityList =
                     CatchesFirst;
+                // "Add ribbons: OFF": Auto-Legality awards none (Refine then strips any left over).
+                APILegality.SetAllLegalRibbons = options.AddRibbons;
 
                 if (save is SAV8BSLuminescent)
                     return generationSave.GetLegalFromSet(set);
@@ -498,7 +653,7 @@ public sealed class LegalizerService : ILegalizerService
                 // exact trainer/version match. Some species are transfer-only, so keep a
                 // legal fallback that still carries the full modern trainer identity.
                 APILegality.PriorityOrder = [generationSave.Version, .. eligible.Where(z => z != generationSave.Version)];
-                var native = generationSave.GetLegalFromSet(set);
+                var native = Asked(generationSave.GetLegalFromSet(set));
                 var nativeOwned = TryOwn(session, native, out var ownedNative);
                 if (nativeOwned && save.IsFromTrainer(ownedNative.Created))
                     return ownedNative;
@@ -507,7 +662,7 @@ public sealed class LegalizerService : ILegalizerService
                 // steers transfer species toward ordinary catchable encounters instead
                 // of fixed-OT distributions.
                 APILegality.PriorityOrder = [.. eligible.OrderBy(z => z)];
-                var transfer = generationSave.GetLegalFromSet(set);
+                var transfer = Asked(generationSave.GetLegalFromSet(set));
                 if (TryOwn(session, transfer, out var ownedTransfer))
                     return ownedTransfer;
 
@@ -522,12 +677,22 @@ public sealed class LegalizerService : ILegalizerService
                 if (transfer.Status is LegalizationResult.Regenerated)
                     return transfer;
                 return native with { Status = LegalizationResult.Failed };
+
+                // Auto-Legality falls back to the species' other forms when the asked one has no
+                // encounter it can satisfy (a Hisuian form searched oldest-first came back Johto):
+                // a result in another form than the one asked is not what was asked.
+                APILegality.AsyncLegalizationResult Asked(APILegality.AsyncLegalizationResult result) =>
+                    result.Status is LegalizationResult.Regenerated && set.Form != 0 && result.Created.Form != set.Form
+                    && !FormInfo.IsBattleOnlyForm(set.Species, set.Form, save.Generation)
+                        ? result with { Status = LegalizationResult.Failed }
+                        : result;
             }
             finally
             {
                 APILegality.GameVersionPriority = previousPriority;
                 APILegality.PriorityOrder = previousOrder;
                 EncounterMovesetGenerator.PriorityList = previousGroups;
+                APILegality.SetAllLegalRibbons = previousRibbons;
             }
         }
     }
@@ -562,14 +727,24 @@ public sealed class LegalizerService : ILegalizerService
 
     public GenerationOutcome FillLivingDex(ISaveEngineSession session, byte[] compressedBundle, Action<int, int>? onProgress = null, CancellationToken cancellationToken = default)
     {
-        if (session is not SaveEngineSession engineSession)
+        if (session is not SaveEngineSession)
             return new GenerationOutcome(false, "Unsupported session type.");
         if (compressedBundle is not { Length: > 0 })
             return new GenerationOutcome(false, "No living dex bundle for this game - nothing written.");
 
-        var save = engineSession.SaveFile;
-        var capacity = save.BoxCount * save.BoxSlotCount;
-        var placed = engineSession.PlaceLivingDex(compressedBundle);
+        var capacity = session is SaveEngineSession engineSession
+            ? engineSession.SaveFile.BoxCount * engineSession.SaveFile.BoxSlotCount
+            : session.Snapshot.Slots.Count(slot => slot.Box >= 0);
+        int placed;
+        try
+        {
+            placed = session.PlaceLivingDex(compressedBundle);
+        }
+        catch (Exception error) when (error is InvalidOperationException or InvalidDataException or EndOfStreamException)
+        {
+            return new GenerationOutcome(false, error.Message);
+        }
+        // The hack has the newer species too: they follow Black 2's.
         onProgress?.Invoke(placed, capacity);
         return placed == 0
             ? new GenerationOutcome(false, "The bundle held no compatible Pokémon; nothing was written.")

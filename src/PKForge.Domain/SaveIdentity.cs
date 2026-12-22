@@ -41,6 +41,8 @@ public enum SaveLayoutFamily
     GsChroniclesCfru = 6,
     /// <summary>Diamond and Pearl: one save format, the edition is not in the bytes.</summary>
     DiamondPearl = 7,
+    /// <summary>Red, Blue, Green and Japanese Blue: one save format. Yellow is a different save.</summary>
+    RedBlue = 8,
 }
 
 /// <summary>
@@ -156,7 +158,11 @@ public static class SaveIdentityRules
             "GS Chronicles" => SaveFormat.GsChronicles,
             _ => SaveFormat.Standard,
         };
-        return new SaveIdentityGuess(label, FamilyOf(engineGame), format, suggested, label);
+        var family = FamilyOf(engineGame);
+        // Red/Blue/Green share one layout and no art of their own: leave the sticker blank
+        // until the player picks a cartridge, so an unchosen save is never shown as Green.
+        var art = family == SaveLayoutFamily.RedBlue ? null : label;
+        return new SaveIdentityGuess(label, family, format, suggested, art);
     }
 
     public static SaveLayoutFamily FamilyOf(string engineGame) => engineGame switch
@@ -165,11 +171,42 @@ public static class SaveIdentityRules
         "Ruby" or "Sapphire" or "Ruby / Sapphire" => SaveLayoutFamily.RubySapphire,
         "FireRed" or "LeafGreen" or "FireRed / LeafGreen" => SaveLayoutFamily.FireRedLeafGreen,
         "Diamond" or "Pearl" or "Diamond / Pearl" => SaveLayoutFamily.DiamondPearl,
+        "Red / Blue" => SaveLayoutFamily.RedBlue,
         "Unbound" => SaveLayoutFamily.UnboundCfru,
         "Radical Red" => SaveLayoutFamily.Cfru,
         "GS Chronicles" => SaveLayoutFamily.GsChroniclesCfru,
         _ => SaveLayoutFamily.Other,
     };
+
+    /// <summary>
+    /// The edition a file's own name points at ("Pokemon - Blue Version (USA).sav" → Blue), as
+    /// an index into <paramref name="choices"/>, or -1. Only a whole word counts, so "FireRed"
+    /// never reads as Red. The edition picker starts on it; the player still confirms.
+    /// </summary>
+    public static int EditionFromFileName(IReadOnlyList<SaveGameChoice> choices, string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName)) return -1;
+        var words = Regex.Split(Path.GetFileNameWithoutExtension(fileName).ToLowerInvariant(), "[^a-z]+")
+            .Where(w => w.Length > 0).ToHashSet(StringComparer.Ordinal);
+        var matches = new List<int>();
+        for (var i = 0; i < choices.Count; i++)
+        {
+            if (choices[i].IsHack) continue;
+            // "Pokémon Blue (INT)" → "blue", "Pokémon FireRed" → "firered".
+            var name = Regex.Replace(choices[i].Label, @"\([^)]*\)", "").Trim();
+            var key = name.Split(' ', StringSplitOptions.RemoveEmptyEntries).LastOrDefault()?.ToLowerInvariant();
+            if (key is { Length: > 0 } && words.Contains(key)) matches.Add(i);
+        }
+        if (matches.Count == 0) return -1;
+        // Blue is two cartridges: a Japanese file name picks the Japanese one.
+        var japanese = words.Overlaps(["japan", "jp", "jpn", "j"]);
+        return matches.FirstOrDefault(i => choices[i].Label.Contains("(JP)", StringComparison.Ordinal) == japanese, matches[0]);
+    }
+
+    /// <summary>True when the file's own name says Yellow (a Red/Blue-layout save whose bytes do not).</summary>
+    public static bool FileNameSaysYellow(string? fileName) =>
+        !string.IsNullOrWhiteSpace(fileName)
+        && Regex.IsMatch(Path.GetFileNameWithoutExtension(fileName), @"(?i)(^|[^a-z])yellow([^a-z]|$)");
 
     /// <summary>
     /// The "this game is…" answers a save can take. Only games whose engine reads this
@@ -200,6 +237,17 @@ public static class SaveIdentityRules
             new("pearl", "Pokémon Pearl", SaveFormat.Standard, "Pokémon Pearl", false),
             new("hack-dp", "Diamond/Pearl-based ROM hack", SaveFormat.Standard, null, true),
         ],
+        // Idea from community PR #60 by gui-camargo (issue #53). International Blue and
+        // Japanese Green share one PKHeX version id (GN); the shelf still tells them apart.
+        // Art labels are the bundled asset names, not the menu text.
+        SaveLayoutFamily.RedBlue =>
+        [
+            new("red", "Pokémon Red", SaveFormat.Standard, "Pokémon Red", false),
+            new("blue-int", "Pokémon Blue (INT)", SaveFormat.Standard, "Pokémon Blue", false),
+            new("green-jp", "Pokémon Green (JP)", SaveFormat.Standard, "Pokémon Blue [INT]/Green [JP]", false),
+            new("blue-jp", "Pokémon Blue (JP)", SaveFormat.Standard, "Pokémon Blue [JP]", false),
+            new("hack-rb", "Red/Blue-based ROM hack", SaveFormat.Standard, null, true),
+        ],
         SaveLayoutFamily.UnboundCfru =>
         [
             new("unbound", "Pokémon Unbound", SaveFormat.Unbound, "Pokémon Unbound", true),
@@ -224,13 +272,15 @@ public static class SaveIdentityRules
     };
 
     /// <summary>
-    /// True for a save of a shared-format pair (Ruby/Sapphire, FireRed/LeafGreen, Diamond/Pearl)
+    /// True for a save of a shared-format pair (Ruby/Sapphire, FireRed/LeafGreen, Diamond/Pearl,
+    /// Red/Blue/Green)
     /// that its own Pokémon could not place (the guess is still the pair) and the player has
     /// not said which edition it is yet.
     /// </summary>
     public static bool NeedsEditionChoice(SaveIdentityGuess guess, string? gameChoiceId) =>
         gameChoiceId is null && guess.Label.Contains(" / ", StringComparison.Ordinal)
-        && guess.Family is SaveLayoutFamily.RubySapphire or SaveLayoutFamily.FireRedLeafGreen or SaveLayoutFamily.DiamondPearl;
+        && guess.Family is SaveLayoutFamily.RubySapphire or SaveLayoutFamily.FireRedLeafGreen
+            or SaveLayoutFamily.DiamondPearl or SaveLayoutFamily.RedBlue;
 
     /// <summary>Every choice across families, for resolving a persisted id.</summary>
     public static SaveGameChoice? FindChoice(string? id, SaveLayoutFamily family, string detectedLabel) =>
@@ -243,7 +293,8 @@ public static class SaveIdentityRules
         "radicalred" or "hack-cfru" => SaveFormat.RadicalRed,
         "gschronicles" => SaveFormat.GsChronicles,
         "emerald" or "hack-emerald" or "ruby" or "sapphire" or "hack-rs" or "firered" or "leafgreen" or "hack-frlg"
-            or "diamond" or "pearl" or "hack-dp" => SaveFormat.Standard,
+            or "diamond" or "pearl" or "hack-dp"
+            or "red" or "blue-int" or "green-jp" or "blue-jp" or "hack-rb" => SaveFormat.Standard,
         _ => SaveFormat.Auto,
     };
 

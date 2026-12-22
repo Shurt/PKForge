@@ -58,7 +58,7 @@ public static class SaveIdentitySheet
                 await PickColorAsync(host, store, current, save.Generation);
                 return false;
             case GameOption when guess is not null:
-                await PickGameAsync(host, store, current, guess);
+                await PickGameAsync(host, store, current, guess, save.FileName);
                 return false;
             case RomHackNotice.EditOption when flaggedHack:
                 if (await PadMenu.ConfirmAsync(host, RomHackNotice.Title, RomHackNotice.Warning, RomHackNotice.EditOption))
@@ -112,7 +112,7 @@ public static class SaveIdentitySheet
         store.Set(current with { ColorKey = choice == eraOption ? null : picked.Key });
     }
 
-    private static async Task PickGameAsync(Grid host, ISaveIdentityStore store, SaveIdentity current, SaveIdentityGuess guess)
+    private static async Task PickGameAsync(Grid host, ISaveIdentityStore store, SaveIdentity current, SaveIdentityGuess guess, string fileName)
     {
         var choices = SaveIdentityRules.ChoicesFor(guess.Family, guess.Label);
         var options = choices.Select(c => new PadOption(
@@ -125,6 +125,9 @@ public static class SaveIdentitySheet
             SaveLayoutFamily.Other => "Pick the retail game, or mark it as a ROM hack built on it.",
             _ => "Only games that share this save's layout are listed. A ROM hack built on it keeps the retail engine.",
         };
+        // Two editions can share a layout (Red and Blue do): the file's own name is a hint, never a decision.
+        if (current.GameChoiceId is null && SaveIdentityRules.EditionFromFileName(choices, fileName) is var hinted and >= 0)
+            message += $"\nThe file name suggests {choices[hinted].Label}.";
         var choice = await PadMenu.ShowAsync(host, "This game is…", message, options);
         if (choice is null) return;
         var picked = choices.First(c => choice.StartsWith(c.Label, StringComparison.Ordinal));

@@ -11,7 +11,7 @@ namespace PKForge.Engine.RadicalRed;
 /// everything else verbatim; identical layout to Unbound's compact mon).
 ///
 /// Layout verified against CFRU include/pokemon.h + include/new/pokemon_storage_system.h
-/// and the owner's champion save (Terapagos: species 1370, IV word 0xBFFFFFFF,
+/// and a real champion save (Terapagos: species 1370, IV word 0xBFFFFFFF,
 /// champion+obedient ribbon bits in the single u32 at 0x4C, level 85, 308/308 HP at
 /// 0x54/0x56). All edits patch the backing buffer in place; unknown bytes (the ribbon
 /// word, contest stats, status) are never touched.
@@ -249,6 +249,10 @@ internal sealed class RadicalRedMon
     public bool IsEmpty => Species == 0;
 
     public bool LooksValid => Species is > 0 and <= 2500 && Experience is > 0 and <= 2_000_000;
+
+    /// <summary>A record whose party form can be built: a species and a sane EXP. Unlike
+    /// <see cref="LooksValid"/> it accepts EXP 0, which a level-1 Pokémon really stores.</summary>
+    public bool CanEnterParty => Species is > 0 and <= 2500 && Experience <= 2_000_000;
 
     /// <summary>Visual level: stored in the party tail; derived from exp + growth for PC mons.</summary>
     public int Level => Party ? Raw[0x54] : Data.LevelForExperience(Species, Experience);

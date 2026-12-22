@@ -1,6 +1,5 @@
 using PKForge.Domain;
 using PKHeX.Core;
-using PKHeX.Core.AutoMod;
 
 namespace PKForge.Engine;
 
@@ -22,6 +21,9 @@ public static class BulkBoxActions
     public static BulkOutcome SetShiny(ISaveEngineSession session, IReadOnlyList<(int Box, int Slot)> slots, bool shiny,
         bool keepLegal = true, Action<int, int>? onProgress = null, CancellationToken cancellationToken = default)
     {
+        // A ROM hack with its own batch reader: no legality to keep, every one is changed.
+        if (OwnBatch(session))
+            return new BulkOutcome(session.BatchApplySlots(slots, [shiny ? "Shiny=Yes" : "Shiny=No"]), 0, []);
         var (engine, save) = Require(session);
         var changed = 0;
         var notes = new List<string>();
@@ -103,6 +105,7 @@ public static class BulkBoxActions
     /// <summary>Restores HP, status and PP (PKM.Heal) for party members; boxed mons get their PP back.</summary>
     public static BulkOutcome Heal(ISaveEngineSession session, IReadOnlyList<(int Box, int Slot)> slots)
     {
+        if (OwnBatch(session)) return new BulkOutcome(session.BatchApplySlots(slots, ["Heal"]), 0, []);
         var (engine, save) = Require(session);
         var changed = 0;
         foreach (var (box, slot) in slots)
@@ -135,11 +138,16 @@ public static class BulkBoxActions
             var detail = session.ReadEntity(box, slot);
             if (detail.IsEmpty) continue;
             var rng = session.GetRngInfo(box, slot);
-            var tid = session.GetMetInfo(box, slot).TID;
+            int? tid;
+            try { tid = session.GetMetInfo(box, slot).TID; }
+            catch (NotSupportedException) { tid = null; } // a ROM hack
             var label = box == -1 ? $"Party {slot + 1}" : $"B{box + 1}-{slot + 1}";
             bySlot[label] = (box, slot);
-            fingerprints.Add(new MonFingerprint(rng.Pid, rng.EncryptionConstant, detail.OriginalTrainer, tid, label,
-                detail.Nickname is { Length: > 0 } ? detail.Nickname : detail.SpeciesName));
+            var name = detail.Nickname is { Length: > 0 } ? detail.Nickname : detail.SpeciesName;
+            // Gen 1/2 have no PID: every Pokémon of a trainer would share one fingerprint. A ROM hack's
+            // may be 0 or one cheat's, with no trainer number to tell them apart.
+            fingerprints.Add(new MonFingerprint(rng.Pid, rng.EncryptionConstant, detail.OriginalTrainer, tid ?? 0, label, name,
+                session.Generation <= 2 || tid is null ? $"{rng.Pid:X8}:{MonFingerprint.GameBoy(detail.Species, detail.Level, rng.IVs, name)}" : null));
         }
 
         var extras = new List<(int Box, int Slot)>();
@@ -156,6 +164,9 @@ public static class BulkBoxActions
     {
         if (!notes.Contains(note)) notes.Add(note);
     }
+
+    /// <summary>A ROM hack session that runs batch lines itself: heal and shiny go through it.</summary>
+    public static bool OwnBatch(ISaveEngineSession? session) => session is not null and not SaveEngineSession && session.SupportsBoxTools;
 
     private static (SaveEngineSession Engine, SaveFile Save) Require(ISaveEngineSession session)
     {

@@ -849,6 +849,9 @@ public sealed class HomePage : ContentPage, IPadHandler
             new PadOption(trainerProfiles.UseCurrentTrainerForGeneration
                 ? "Generated Pokémon obey trainer: ON"
                 : "Generated Pokémon obey trainer: OFF", IconPath: "profile"),
+            new PadOption(trainerProfiles.AddRibbonsToGenerated ? "Generated Pokémon get ribbons: ON" : "Generated Pokémon get ribbons: OFF",
+                IconPath: "ribbons", Detail: "An event Pokémon always keeps its own."),
+            new PadOption($"Generated IVs: {TrainerProfileStore.IvLabel(trainerProfiles.GeneratedIvs)}", IconPath: "stats"),
             new PadOption($"Download full sprite pack ({SpritePackDownloader.SizeHint})", IconPath: "download"),
             new PadOption("Rescan games", IconPath: "refresh"),
             new PadOption("Scan report", IconPath: "report"),
@@ -864,6 +867,21 @@ public sealed class HomePage : ContentPage, IPadHandler
                 _viewModel.Status = trainerProfiles.UseCurrentTrainerForGeneration
                     ? "Generated Pokémon will be owned by the open save's trainer."
                     : "Generated Pokémon may use Auto-Legality trainer data.";
+                break;
+            case var ribbons when ribbons?.StartsWith("Generated Pokémon get ribbons:", StringComparison.Ordinal) == true:
+                trainerProfiles.SetAddRibbonsToGenerated(!trainerProfiles.AddRibbonsToGenerated);
+                _viewModel.Status = trainerProfiles.AddRibbonsToGenerated
+                    ? "Generated Pokémon get every ribbon they could have earned."
+                    : "Generated Pokémon get only the ribbons they need to be legal.";
+                break;
+            case var ivs when ivs?.StartsWith("Generated IVs:", StringComparison.Ordinal) == true:
+                trainerProfiles.SetGeneratedIvs(trainerProfiles.GeneratedIvs switch
+                {
+                    GeneratedIvMode.Perfect => GeneratedIvMode.Random,
+                    GeneratedIvMode.Random => GeneratedIvMode.LegalMinimum,
+                    _ => GeneratedIvMode.Perfect,
+                });
+                _viewModel.Status = $"Generated IVs: {TrainerProfileStore.IvLabel(trainerProfiles.GeneratedIvs)}.";
                 break;
             case var pack when pack?.StartsWith("Download full sprite pack", StringComparison.Ordinal) == true:
                 await DownloadSpritePackAsync();
@@ -1312,8 +1330,7 @@ public sealed class HomePage : ContentPage, IPadHandler
                 await PadMenu.ShowAsync(_hostGrid, "Save unavailable", "This save is no longer linked on this device.", "Back");
                 return false;
             }
-            if (sessions.Current is { } opened && sessions.CurrentSession is { } live
-                && !live.Serialize().Span.SequenceEqual(opened.Snapshot.OriginalBytes.Span))
+            if (sessions.HasUnwrittenEdits())
             {
                 await PadMenu.ShowAsync(_hostGrid, "Open save has changes",
                     "Finish saving changes in the open save before switching to this copy.", "Back");

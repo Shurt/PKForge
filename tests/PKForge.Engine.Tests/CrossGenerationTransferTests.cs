@@ -239,6 +239,8 @@ public sealed class CrossGenerationTransferTests
             Assert.Contains("Likely flagged", preview.Verdict);
     }
 
+    /// <summary>A form the game taking it has no model for froze Shield's camp and battles: no
+    /// route may leave one there. The Pokémon takes its base form, as a downgrade does.</summary>
     [Fact]
     public void NoRouteLeavesAFormTheGameLacks()
     {

@@ -35,7 +35,7 @@ public sealed class LivingDexRouteMap : SKCanvasView
         Compact = compact;
         EnableTouchEvents = false;
         InputTransparent = true;
-        PaintSurface += Paint;
+        PaintSurface += PaintGuard.Wrap("LivingDexRouteMap.Paint", Paint);
         Unloaded += (_, _) => Stop();
     }
 

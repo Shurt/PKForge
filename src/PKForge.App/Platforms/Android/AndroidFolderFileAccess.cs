@@ -90,17 +90,24 @@ public sealed class AndroidFolderFileAccess : IFolderFileAccess
             DocumentsContract.Document.ColumnDisplayName,
             DocumentsContract.Document.ColumnMimeType,
         ];
-        using var cursor = Resolver.Query(childrenUri, projection, null, null, null);
+        var cursor = Resolver.Query(childrenUri, projection, null, null, null);
         if (cursor is null) return [];
 
         var children = new List<Child>();
-        while (cursor.MoveToNext())
+        try
         {
-            var docId = cursor.GetString(0);
-            var name = cursor.GetString(1);
-            if (docId is null || name is null) continue;
-            if (cursor.GetString(2) == DocumentsContract.Document.MimeTypeDir) continue;
-            children.Add(new Child(docId, name));
+            while (cursor.MoveToNext())
+            {
+                var docId = cursor.GetString(0);
+                var name = cursor.GetString(1);
+                if (docId is null || name is null) continue;
+                if (cursor.GetString(2) == DocumentsContract.Document.MimeTypeDir) continue;
+                children.Add(new Child(docId, name));
+            }
+        }
+        finally
+        {
+            ContentCursors.Release(cursor);
         }
         return children;
     }

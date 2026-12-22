@@ -14,7 +14,8 @@ namespace PKForge.App;
 [Activity(Theme = "@style/Maui.SplashTheme", MainLauncher = true,
     Icon = "@mipmap/pkforge", RoundIcon = "@mipmap/pkforge_round",
     ScreenOrientation = ScreenOrientation.SensorLandscape,
-    ConfigurationChanges = ConfigChanges.ScreenSize | ConfigChanges.Orientation | ConfigChanges.UiMode | ConfigChanges.ScreenLayout | ConfigChanges.SmallestScreenSize | ConfigChanges.Density)]
+    ConfigurationChanges = ConfigChanges.ScreenSize | ConfigChanges.Orientation | ConfigChanges.UiMode | ConfigChanges.ScreenLayout | ConfigChanges.SmallestScreenSize | ConfigChanges.Density
+        | ConfigChanges.Keyboard | ConfigChanges.KeyboardHidden | ConfigChanges.Navigation)]
 public sealed class MainActivity : MauiAppCompatActivity
 {
     private const string MovedToMainScreen = "pkforge.moved-to-main-screen";
@@ -73,8 +74,23 @@ public sealed class MainActivity : MauiAppCompatActivity
     protected override void OnResume()
     {
         base.OnResume();
+        ClaimFocusIfFree();
         OpenPokeparkFromIntent();
         SecondaryDisplayHost()?.ResumeAfterActivityPause();
+    }
+
+    /// <summary>
+    /// Pairing or unplugging a controller changes the keyboard and navigation configuration.
+    /// The activity is kept (see ConfigurationChanges): recreating it tore down the MAUI window
+    /// under pages still loading images, and dropped the lower screen. A pad that goes away
+    /// mid-hold never sends its key-up, so its repeat stops here.
+    /// </summary>
+    public override void OnConfigurationChanged(Android.Content.Res.Configuration newConfig)
+    {
+        base.OnConfigurationChanged(newConfig);
+        StopHatRepeat();
+        StopKeyRepeat();
+        _hatDirection = null;
     }
 
     protected override void OnNewIntent(Intent? intent)
@@ -115,14 +131,53 @@ public sealed class MainActivity : MauiAppCompatActivity
     public override void OnWindowFocusChanged(bool hasFocus)
     {
         base.OnWindowFocusChanged(hasFocus);
+        if (hasFocus) ClaimFocusIfFree();
         if (!hasFocus || Window is not { DecorView: { } decorView } window) return;
         if (AndroidX.Core.View.WindowCompat.GetInsetsController(window, decorView) is not { } controller) return;
         controller.SystemBarsBehavior = AndroidX.Core.View.WindowInsetsControllerCompat.BehaviorShowTransientBarsBySwipe;
         controller.Hide(AndroidX.Core.View.WindowInsetsCompat.Type.SystemBars());
     }
 
+    /// <summary>
+    /// After a touch Android is in touch mode, and the first directional key only takes it
+    /// out of it: when no view holds focus, Android hands focus to one and swallows the key
+    /// before <see cref="DispatchKeyEvent"/> ever sees it. So the first press after a tap did
+    /// nothing, on every screen. A one-pixel view that may hold focus in touch mode keeps it
+    /// whenever nothing else does; a text field that is tapped still takes it as usual.
+    /// </summary>
+    private Android.Views.View? _focusKeeper;
+
+    private void ClaimFocusIfFree()
+    {
+        if (Window?.DecorView is not ViewGroup decor) return;
+        if (_focusKeeper is null || _focusKeeper.Parent is null)
+        {
+            _focusKeeper ??= new Android.Views.View(this)
+            {
+                Focusable = true,
+                FocusableInTouchMode = true,
+                ImportantForAccessibility = ImportantForAccessibility.No,
+            };
+            (_focusKeeper.Parent as ViewGroup)?.RemoveView(_focusKeeper);
+            decor.AddView(_focusKeeper, new ViewGroup.LayoutParams(1, 1));
+        }
+        if (CurrentFocus is null or ViewGroup) _focusKeeper.RequestFocus();
+    }
+
+    public override bool DispatchTouchEvent(MotionEvent? e)
+    {
+        var handled = base.DispatchTouchEvent(e);
+        if (e?.ActionMasked is MotionEventActions.Up or MotionEventActions.Cancel) ClaimFocusIfFree();
+        return handled;
+    }
+
     public override bool DispatchKeyEvent(KeyEvent? e)
     {
+        // Enter typed into a text field belongs to the field (it finishes the text), not to the
+        // page as A: in the editor's Nickname field it opened "Unsaved changes" and then picked
+        // the Pokémon up. The pad's own A button still acts as A everywhere.
+        if (e is { KeyCode: Keycode.Enter or Keycode.NumpadEnter } && CurrentFocus is Android.Widget.EditText)
+            return base.DispatchKeyEvent(e);
         if (e?.Action == KeyEventActions.Down && ResolveButton(e.KeyCode) is { } button)
         {
             // Direction and L/R repeats are owned by the app's own timers (the hat timer
@@ -398,12 +453,16 @@ public sealed class AndroidSecondaryDisplayHost(IServiceProvider services) : ISe
         cancellationToken.ThrowIfCancellationRequested();
         Dismiss();
         _resumeAfterActivityPause = false;
+        StopWaitingForDisplay();
         return ValueTask.CompletedTask;
     }
 
     internal void SuspendForActivityPause()
     {
-        _resumeAfterActivityPause |= _presentation?.IsShowing == true;
+        // Not IsShowing: going to sleep turns the lower display off, and Android may already
+        // have dismissed the Presentation by the time the activity pauses.
+        _resumeAfterActivityPause |= _presentation is not null;
+        StopWaitingForDisplay();
         Dismiss();
     }
 
@@ -411,10 +470,43 @@ public sealed class AndroidSecondaryDisplayHost(IServiceProvider services) : ISe
     {
         if (!_resumeAfterActivityPause)
             return;
+        if (ResolveDisplay() is null)
+        {
+            // Waking from sleep resumes the activity before the lower display is back on:
+            // wait for it instead of giving the lower screen up.
+            WaitForDisplay();
+            return;
+        }
 
         _resumeAfterActivityPause = false;
+        StopWaitingForDisplay();
         try { _ = ShowAsync(); }
         catch { /* A removed or unavailable secondary display must not break resume. */ }
+    }
+
+    private DisplayWaiter? _displayWaiter;
+
+    private void WaitForDisplay()
+    {
+        if (_displayWaiter is not null) return;
+        if (Platform.AppContext.GetSystemService(Android.Content.Context.DisplayService) is not DisplayManager manager) return;
+        _displayWaiter = new DisplayWaiter(manager, ResumeAfterActivityPause);
+        manager.RegisterDisplayListener(_displayWaiter, new Handler(Looper.MainLooper!));
+    }
+
+    private void StopWaitingForDisplay()
+    {
+        if (_displayWaiter is null) return;
+        _displayWaiter.Manager.UnregisterDisplayListener(_displayWaiter);
+        _displayWaiter = null;
+    }
+
+    private sealed class DisplayWaiter(DisplayManager manager, Action retry) : Java.Lang.Object, DisplayManager.IDisplayListener
+    {
+        public DisplayManager Manager => manager;
+        public void OnDisplayAdded(int displayId) => retry();
+        public void OnDisplayChanged(int displayId) => retry();
+        public void OnDisplayRemoved(int displayId) { }
     }
 
     private void Dismiss()
@@ -456,7 +548,7 @@ public sealed class AndroidSecondaryDisplayHost(IServiceProvider services) : ISe
         if (Platform.CurrentActivity is { } current && LaunchedOnLowerScreen(current)) return null;
 
         bool Usable(Display d) =>
-            d.DisplayId != own && d.IsValid && d.State != DisplayState.Off
+            d.DisplayId != own && d.DisplayId != Display.DefaultDisplay && d.IsValid && d.State != DisplayState.Off
             && (d.Flags & DisplayFlags.Private) == 0
             && !VirtualHints.Any(hint => (d.Name ?? "").Contains(hint, StringComparison.OrdinalIgnoreCase));
 

@@ -76,7 +76,7 @@ public sealed class HexEditorPage : IPadHandler
         _cursorInfo = new Label { TextColor = UiTokens.Ink1, FontFamily = DsChrome.PixelFont, FontSize = UiTokens.TextBody };
 
         _canvas = new SKCanvasView { EnableTouchEvents = true, VerticalOptions = LayoutOptions.Fill };
-        _canvas.PaintSurface += Paint;
+        _canvas.PaintSurface += PaintGuard.Wrap("HexEditorPage.Paint", Paint);
         _canvas.Touch += Touch;
 
         View hints = Kit.WindowHints(

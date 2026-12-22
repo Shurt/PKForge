@@ -111,7 +111,7 @@ public sealed class EvolutionCard : IPadHandler
         }
 
         _stage = new SKCanvasView { HeightRequest = 118 };
-        _stage.PaintSurface += PaintStage;
+        _stage.PaintSurface += PaintGuard.Wrap("EvolutionCard.PaintStage", PaintStage);
         if (_sprites is not null)
         {
             void Repaint() => MainThread.BeginInvokeOnMainThread(() => { if (!_closed) _stage.InvalidateSurface(); });

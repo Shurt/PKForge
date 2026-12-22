@@ -17,7 +17,7 @@ namespace PKForge.Engine;
 /// </summary>
 public static class MonFieldService
 {
-    /// <summary>True for sessions backed by a PKHeX save (not romhack adapters).</summary>
+    /// <summary>True for sessions backed by a PKHeX save.</summary>
     public static bool IsSupported(ISaveEngineSession session) => session is SaveEngineSession;
 
     // ── Form ──
@@ -83,9 +83,10 @@ public static class MonFieldService
             notes.Add($"Form timer set to {max} day(s).");
         }
 
-        if (box == -1) pk.ResetPartyStats();
+        engine.FollowStatInputs(pk, box);
         var after = Report(pk);
-        Write(engine, box, slot, pk);
+        // The new form is registered in the Pokédex, as a species edit or an evolution is.
+        Write(engine, box, slot, pk, NewcomerImport.For(engine.SaveFile, pk));
 
         string? warning = null;
         if (!engine.SaveFile.Personal.IsPresentInGame(pk.Species, (byte)form))
@@ -258,7 +259,7 @@ public static class MonFieldService
         if (!NatureFacts.IsValid(nature)) throw new ArgumentOutOfRangeException(nameof(nature));
         if ((int)pk.StatAlignment == nature) return;
         pk.StatAlignment = (Nature)nature;
-        if (box == -1) pk.ResetPartyStats();
+        engine.FollowStatInputs(pk, box);
         Write(engine, box, slot, pk);
     }
 
@@ -326,11 +327,15 @@ public static class MonFieldService
         {
             // The PID is tied to the IVs or the encounter (Gen 3/4 wild, Sword/Shield
             // overworld): rebuild at the same origin rather than leave it illegal. Kept only
-            // when it is still this trainer's mon, caught where it was.
+            // when it is still this trainer's mon, caught where it was, and still the kind of
+            // shiny asked for: an origin that only allows stars may rebuild a requested square
+            // as a legal star, which would silently swap the player's choice.
             var rebuilt = LegalizerService.LegalizeKeepingOrigin(engine.SaveFile, pk, shiny);
             if (rebuilt.Species == original.Species && rebuilt.ID32 == original.ID32
                 && rebuilt.MetLocation == original.MetLocation && rebuilt.WasEgg == original.WasEgg
-                && rebuilt.IsShiny == (kind != ShinyKind.None) && new LegalityAnalysis(rebuilt).Valid)
+                && rebuilt.IsShiny == (kind != ShinyKind.None)
+                && (kind == ShinyKind.None || ShinyOf(rebuilt).Kind == ShinyOf(pk).Kind)
+                && new LegalityAnalysis(rebuilt).Valid)
                 pk = rebuilt;
         }
         Write(engine, box, slot, pk);
@@ -743,13 +748,14 @@ public static class MonFieldService
         return (engine, pk);
     }
 
-    /// <summary>The session's surgical slot write: no dex, record or handler side effects.</summary>
-    private static void Write(SaveEngineSession engine, int box, int slot, PKM pk)
+    /// <summary>The session's surgical slot write: no dex, record or handler side effects unless
+    /// <paramref name="settings"/> asks for the Pokédex (a form change).</summary>
+    private static void Write(SaveEngineSession engine, int box, int slot, PKM pk, EntityImportSettings? settings = null)
     {
         pk.RefreshChecksum();
         var save = engine.SaveFile;
-        if (box == -1) save.SetPartySlotAtIndex(pk, slot, EntityImportSettings.None);
-        else save.SetBoxSlotAtIndex(pk, box, slot, EntityImportSettings.None);
+        if (box == -1) save.SetPartySlotAtIndex(pk, slot, settings ?? EntityImportSettings.None);
+        else save.SetBoxSlotAtIndex(pk, box, slot, settings ?? EntityImportSettings.None);
     }
 
     private static (bool Valid, HashSet<string> Lines) Report(PKM pk)

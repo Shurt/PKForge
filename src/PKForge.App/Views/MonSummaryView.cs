@@ -76,15 +76,15 @@ public sealed class MonSummaryView : ContentView
     public MonSummaryView(ISpriteService sprites)
     {
         _sprites = sprites;
-        _stage.PaintSurface += PaintStage;
-        _sprite.PaintSurface += PaintSprite;
+        _stage.PaintSurface += PaintGuard.Wrap("MonSummaryView.PaintStage", PaintStage);
+        _sprite.PaintSurface += PaintGuard.Wrap("MonSummaryView.PaintSprite", PaintSprite);
         _portrait.Children.Add(_stage);
         _portrait.Children.Add(_sprite);
         _portrait.SizeChanged += (_, _) => PlaceSprite();
-        _facts.PaintSurface += PaintFacts;
-        _tabs.PaintSurface += PaintTabs;
+        _facts.PaintSurface += PaintGuard.Wrap("MonSummaryView.PaintFacts", PaintFacts);
+        _tabs.PaintSurface += PaintGuard.Wrap("MonSummaryView.PaintTabs", PaintTabs);
         _tabs.Touch += OnTabTouch;
-        _page.PaintSurface += PaintPage;
+        _page.PaintSurface += PaintGuard.Wrap("MonSummaryView.PaintPage", PaintPage);
         // No ScrollView + SwipeGestureRecognizer any more: the recognizer's Android touch
         // listener consumed the stream, and the InputTransparent canvas inside could not take
         // it back, so nothing ever scrolled by hand. The canvas reads the finger itself.
@@ -602,8 +602,8 @@ public sealed class MonSummaryView : ContentView
 
         var f = s.Fields;
         var trainer = new List<Row> { Fact("OT", s.OriginalTrainer.Length > 0 ? s.OriginalTrainer : "—", f?.OtGender is { } otGender ? GenderWord(otGender) : null) };
-        if (s.TrainerId is { } tid)
-            trainer.Add(Fact("ID No.", s.SecretId is { } sid ? $"{tid:00000}   SID {sid:00000}" : $"{tid:00000}"));
+        if (s is { TrainerId: not null, Met.Ids: var ids })
+            trainer.Add(Fact("ID No.", s.SecretId is null ? ids.TidText : $"{ids.TidText}   SID {ids.SidText}"));
         if (f?.HandlerName is { } handler)
         {
             var about = new[] { f.HandlerGender is { } hg ? GenderWord(hg) : null, f.HandlerLanguage, f.HandlerFriendship is { } hf ? $"friendship {hf}" : null };

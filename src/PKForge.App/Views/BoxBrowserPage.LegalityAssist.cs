@@ -27,12 +27,15 @@ public sealed partial class BoxBrowserPage
     {
         var session = _sessionsFor();
         var stock = session is SaveEngineSession && session.SupportsLegalityAnalysis;
+        // A ROM hack that runs batch lines itself has no legality: shiny and heal only.
+        var ownBatch = BulkBoxActions.OwnBatch(session);
         return Menu(
             stock ? Allowed(SaveAction.BatchEdit, new(BulkLegalize, IconPath: "fix")) : null,
             stock ? Allowed(SaveAction.BatchEdit, new(BulkShiny, IconPath: "shiny")) : null,
-            stock ? Allowed(SaveAction.BatchEdit, new(BulkUnshiny, IconPath: "shiny")) : null,
+            ownBatch ? Allowed(SaveAction.BatchEdit, new(BulkShiny, IconPath: "shiny")) : null,
+            stock || ownBatch ? Allowed(SaveAction.BatchEdit, new(BulkUnshiny, IconPath: "shiny")) : null,
             stock && session!.Generation >= 6 ? Allowed(SaveAction.BatchEdit, new(BulkHandler, IconPath: "trainer")) : null,
-            session is SaveEngineSession ? Allowed(SaveAction.BatchEdit, new(BulkHeal, IconPath: "heal")) : null,
+            session is SaveEngineSession || ownBatch ? Allowed(SaveAction.BatchEdit, new(BulkHeal, IconPath: "heal")) : null,
             Allowed(SaveAction.Release, new(BulkClones, IconPath: "release")));
     }
 
@@ -53,7 +56,7 @@ public sealed partial class BoxBrowserPage
             {
                 var shiny = choice == BulkShiny;
                 var hax = HaXMode.IsOn;
-                await RunBulkAsync(choice, (shiny
+                await RunBulkAsync(choice, BulkBoxActions.OwnBatch(_sessionsFor()) ? "This ROM hack has no legality check." : (shiny
                         ? "Marked Pokémon become shiny. "
                         : "Marked Pokémon lose their shininess. ") +
                     (hax ? "HaX mode: the PID is rewritten even when that breaks legality."

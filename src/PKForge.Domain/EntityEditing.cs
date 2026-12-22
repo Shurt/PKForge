@@ -1,15 +1,43 @@
+using System.Globalization;
+using System.Text.Json.Serialization;
+
 namespace PKForge.Domain;
 
 /// <summary>An engine-owned mutable save document. All access goes through this session; callers never see engine types.</summary>
 public interface ISaveEngineSession : IDisposable
 {
+    /// <summary>Called when this save becomes the one the player has open (legality era).</summary>
+    void MakeActive() { }
+
     SaveSnapshot Snapshot { get; }
     EntityDetail ReadEntity(int box, int slot);
     void ApplyEdit(int box, int slot, EntityEdit edit);
+    /// <summary>The save's bytes as they would be written. Side-effect free: a preview, a hex
+    /// view or a write that is then refused leaves no trace anywhere.</summary>
     ReadOnlyMemory<byte> Serialize();
 
     /// <summary>Ability ids this species/form can legally have in the open save's game.</summary>
     IReadOnlyList<int> GetAbilityChoices(int species, int form);
+
+    /// <summary>
+    /// <see cref="GetAbilityChoices"/> with the slot each one is in (0, 1, 2 the hidden one), for the
+    /// picker's tags. By default the list's order is the slot order.
+    /// </summary>
+    IReadOnlyList<(int Ability, int Slot)> GetAbilitySlots(int species, int form) =>
+        [.. GetAbilityChoices(species, form).Select((id, i) => (id, Math.Min(i, 2)))];
+
+    /// <summary>
+    /// False where a Pokémon records which of its species' abilities it has, not the ability
+    /// itself (Generation 3 and the hacks built on it): an ability from outside its species
+    /// cannot be written there, so no mode should offer one.
+    /// </summary>
+    bool StoresAnyAbility => true;
+
+    /// <summary>
+    /// Whether the open game can hold this national move id (0, no move, always). A pick it
+    /// cannot hold would be dropped on save, so move pickers offer only these.
+    /// </summary>
+    bool StoresMove(int move) => true;
 
     /// <summary>Console generation of the open save (1-9): selects the living dex bundle.</summary>
     int Generation { get; }
@@ -21,6 +49,11 @@ public interface ISaveEngineSession : IDisposable
     /// <summary>The open game's own item name table, indexed by its item ids. Modern
     /// lists misname Gen 1-4 ids (Rare Candy et al); this is per-context truth.</summary>
     IReadOnlyList<string> GetItemNames();
+
+    /// <summary>Names for the held-item ids <see cref="EntityDetail.HeldItem"/> and the slot
+    /// summaries carry. The game's own table, except for an engine that bridges held items to
+    /// PKHeX's modern ids (the CFRU hacks) while its bag keeps the ROM's.</summary>
+    IReadOnlyList<string> GetHeldItemNames() => GetItemNames();
 
     /// <summary>Display names of every form this species has in the open save's game,
     /// indexed by form id. One entry (or an empty name at 0) means no form choice.</summary>
@@ -75,6 +108,11 @@ public interface ISaveEngineSession : IDisposable
     /// <summary>Sets one dex cell (seen/caught).</summary>
     void SetDexEntry(int species, bool seen, bool caught);
 
+    /// <summary>Whether the game has a dex cell for this species. Newer games cut most of
+    /// the National Dex (no Alakazam in Scarlet/Violet); setting such a
+    /// species writes nothing.</summary>
+    bool IsDexSpecies(int species);
+
     /// <summary>
     /// Rule-aware Nuzlocke view built from met data: first catch per route plus
     /// later duplicates, so runs can be audited after the fact.
@@ -83,12 +121,24 @@ public interface ISaveEngineSession : IDisposable
 
     /// <summary>Empties the slot (release). Irreversible except via restore points.</summary>
     void ReleaseSlot(int box, int slot);
+
+    /// <summary>
+    /// The Game Boy games store a box as a list with no gaps, so their save file closes any
+    /// gap an edit leaves. This closes the same gaps in the session, keeping what is shown
+    /// equal to what is written. True when a Pokémon changed slot; other games never pack.
+    /// </summary>
+    bool PackListBoxes() => false;
     /// <summary>
     /// Fills the storage with the pre-generated living dex bundle (built by tools/DexGen,
     /// shipped as an asset): one of each species, copied byte-for-byte. Zero on-device
     /// legalization. Returns how many mons were placed.
     /// </summary>
     int PlaceLivingDex(byte[] compressedBundle);
+    /// <summary>
+    /// The bundled living dex file made for this save's exact game (its entity format, not
+    /// just its generation), or null when none fits: the tool is then not offered.
+    /// </summary>
+    string? LivingDexBundle => null;
     /// <summary>
     /// Sorts the given boxes (null = every box). Mons compact to the front of the
     /// FIRST target box, overflow continues into the next; empties pool at the end.
@@ -98,6 +148,13 @@ public interface ISaveEngineSession : IDisposable
     /// <returns>How many mons were placed.</returns>
     int SortBoxes(SortCriteria criteria, IReadOnlyList<int>? boxes = null, bool reverse = false);
 
+    /// <summary>
+    /// Where each Pokémon of a <see cref="SortBoxes"/> with the same arguments would come from,
+    /// in the order it would be written (compacted from the first target box). Writes nothing.
+    /// Null when this format cannot sort.
+    /// </summary>
+    IReadOnlyList<(int Box, int Slot)>? PreviewSortOrder(SortCriteria criteria, IReadOnlyList<int>? boxes = null, bool reverse = false) => null;
+
     /// <summary>Applies an instruction ("Prop=Value", $suggest/$rand/$shiny) to every non-empty
     /// slot in the given boxes (null = all boxes; -1 = the party). Returns how many mons were touched.</summary>
     int BatchApply(IReadOnlyList<string> instructions, IReadOnlyList<int>? boxes = null);
@@ -106,12 +163,20 @@ public interface ISaveEngineSession : IDisposable
     /// empty and out-of-range slots are skipped. Returns how many mons were touched.</summary>
     int BatchApplySlots(IReadOnlyList<(int Box, int Slot)> slots, IReadOnlyList<string> instructions);
 
+    /// <summary>Batch instructions run on copies by a session with its own records (no legality is
+    /// judged); null when the stock rehearsal (<c>IMonInfoService.DryRunBatch</c>) applies.</summary>
+    BatchDryRun? RehearseBatch(IReadOnlyList<string> instructions, IReadOnlyList<int>? boxes = null, IReadOnlyList<(int Box, int Slot)>? slots = null) => null;
+
     /// <summary>Whether this session implements the box-level bulk tools (sort, batch
     /// editor, battle prep). Romhack sessions refuse them; the UI hides those entries.</summary>
     bool SupportsBoxTools { get; }
 
     /// <summary>Display name of a box (wallpaper names like HEAL, FOREST); "BOX" default.</summary>
     string GetBoxName(int box);
+
+    /// <summary>Whether <see cref="SwapBoxes"/> and <see cref="DeleteBox"/> work on this save;
+    /// most ROM hack sessions refuse them, and the box manager then offers neither.</summary>
+    bool CanArrangeBoxes => true;
 
     /// <summary>Swaps two boxes' entire contents (order management: box 1 with box 2).</summary>
     void SwapBoxes(int a, int b);
@@ -132,6 +197,7 @@ public interface ISaveEngineSession : IDisposable
 
     // ── Trainer card ──
     TrainerInfo GetTrainer();
+
     void SetTrainer(TrainerInfo trainer);
     /// <summary>Makes a Pokémon owned by the current save or a named trainer profile.
     /// Fixed-OT encounters are refused and the edit is committed only when it remains legal.</summary>
@@ -191,6 +257,10 @@ public interface ISaveEngineSession : IDisposable
     bool SupportsLegalFashionUnlock { get; }
     /// <summary>Unlocks only clothing the current game/version can legitimately own.</summary>
     void UnlockAllLegalFashion();
+    /// <summary>Whether this save has the X/Y Style value (Lumiose boutique and restaurant access).</summary>
+    bool SupportsStylePoints { get; }
+    int GetStylePoints();
+    void SetStylePoints(int value);
 
     // ── Mystery Gift inbox ──
     /// <summary>Cards and received-gift records stored by the save. This surface is read-only.</summary>
@@ -247,6 +317,9 @@ public interface ISaveEngineSession : IDisposable
     /// <summary>Awards every obtainable ribbon (see <see cref="GetObtainableRibbonMaxima"/>)
     /// in place. Returns how many ribbon values changed.</summary>
     int AwardAllObtainableRibbons(int box, int slot);
+    /// <summary>Removes every ribbon and mark the Pokémon's legality does not require (an event's
+    /// own ribbon stays), skipping read-only totals. Returns how many ribbon values changed.</summary>
+    int RemoveAllRibbons(int box, int slot) => 0;
 
     /// <summary>Whether offline legality analysis covers this save: stock engine formats
     /// yes; romhack sessions have no legality tables, so their surfaces skip the flows.</summary>
@@ -286,9 +359,13 @@ public sealed record MetInfo(
     bool IsEgg, int EggLocation, string EggLocationName, string EggDate, bool SupportsEggDate,
     int Version, string VersionName, int Language, string LanguageName,
     bool Fateful, int TID, int SID,
-    bool WasEgg = false, bool SupportsWasEgg = false);
+    bool WasEgg = false, bool SupportsWasEgg = false, bool SixDigitIds = false)
+{
+    public TrainerIds Ids => new(TID, SID, SixDigitIds);
+}
 
-/// <summary>A partial met/origin mutation; only non-null fields apply. Dates: null = no change, "" = clear.</summary>
+/// <summary>A partial met/origin mutation; only non-null fields apply. Dates: null = no change, "" = clear.
+/// TID and SID are the 16-bit halves, as in <see cref="TrainerIds"/>.</summary>
 public sealed record MetEdit(
     int? MetLocation = null,
     int? MetLevel = null,
@@ -341,7 +418,8 @@ public sealed record MoveDetailsEdit(IReadOnlyList<int>? PP = null, IReadOnlyLis
 /// <summary>Format-gated Day Care / Nursery data. The game owns breeding and egg state; PKForge only displays it.</summary>
 public sealed record DaycareInfo(bool Supported, IReadOnlyList<DaycareFacility> Facilities);
 public sealed record DaycareFacility(string Name, bool EggAvailable, IReadOnlyList<DaycareSlot> Slots);
-public sealed record DaycareSlot(int Index, bool Occupied, string SpeciesName, string Nickname, int Level, uint? Experience);
+public sealed record DaycareSlot(int Index, bool Occupied, string SpeciesName, string Nickname, int Level, uint? Experience,
+    int Species = 0, int Form = 0, bool Shiny = false);
 /// <summary>Destination of a successful Day Care withdrawal.</summary>
 public sealed record DaycareWithdrawal(int Box, int Slot, string SpeciesName);
 
@@ -416,13 +494,16 @@ public sealed record PokerusInfo(
     int Strain,
     int Days);
 
-/// <summary>A format-supported ribbon, mark, or counted legacy ribbon.</summary>
+/// <summary>A format-supported ribbon, mark, or counted legacy ribbon. A read-only entry is a
+/// total the format derives from other ribbons (Gen 3's contest and battle memory counts): it is
+/// shown for information and never edited.</summary>
 public sealed record RibbonEntry(
     string Id,
     string Name,
     int Value,
     int MaxValue,
-    bool IsMark);
+    bool IsMark,
+    bool IsReadOnly = false);
 
 /// <summary>A Gen 8+ title selection. Choices contains only ribbons and marks the Pokémon owns.</summary>
 public sealed record AffixedRibbonInfo(
@@ -561,7 +642,9 @@ public sealed record EventGiftDetails
     public IReadOnlyList<EventGiftItem> Items { get; init; } = [];
 }
 
-/// <summary>What the user asked for; null fields mean "let the legalizer decide".</summary>
+/// <summary>What the user asked for; null fields mean "let the legalizer decide".
+/// <paramref name="Ivs"/> and <paramref name="AddRibbons"/> left null follow the app's
+/// generator settings (<see cref="IGenerationOwnershipSettings"/>).</summary>
 public sealed record GenerationRequest(
     int Species,
     int? Level,
@@ -571,7 +654,21 @@ public sealed record GenerationRequest(
     int? Ball,
     IReadOnlyList<int>? Moves,
     int Form = 0,
-    bool AllowUnsupportedSpecies = false);
+    bool AllowUnsupportedSpecies = false,
+    GeneratedIvMode? Ivs = null,
+    bool? AddRibbons = null);
+
+/// <summary>How a created Pokémon's IVs are chosen. Whatever the mode, an encounter that fixes
+/// its IVs, or guarantees some perfect ones, keeps them: the Pokémon always stays legal.</summary>
+public enum GeneratedIvMode
+{
+    /// <summary>31 everywhere the encounter allows it (Auto-Legality's default, as before).</summary>
+    Perfect,
+    /// <summary>Rolled at random within what the encounter allows.</summary>
+    Random,
+    /// <summary>As low as the encounter allows: 0, except the perfect IVs it guarantees.</summary>
+    LegalMinimum,
+}
 
 public sealed record GenerationOutcome(bool Success, string Message);
 
@@ -581,29 +678,92 @@ public sealed record BaseStats(int Hp, int Atk, int Def, int SpA, int SpD, int S
 /// so a deposit can record it: same-size formats cannot be told apart from the bytes alone.</param>
 public sealed record SlotExport(byte[] Data, string FileName, string? Format = null);
 
-public sealed record TrainerInfo(string Name, int TID, int SID, uint Money, int Gender);
+/// <summary>
+/// A trainer's ID number and secret ID. Every game stores them as one 32-bit number:
+/// <paramref name="Tid"/> and <paramref name="Sid"/> are its 16-bit halves, which is also what games up
+/// to Gen 6 show. Since Gen 7 (<paramref name="SixDigits"/>) they show its last six decimal digits as
+/// the ID number, and the rest is the secret ID.
+/// </summary>
+public readonly record struct TrainerIds(int Tid, int Sid, bool SixDigits = false)
+{
+    private const uint Digits = 1_000_000;
 
-/// <summary>A reusable ownership identity. DisplayName labels the preset and is never written into a save.</summary>
-public sealed record TrainerProfile(string Id, string DisplayName, string OriginalTrainer, int TID, int SID, int Gender);
+    private uint Whole => (uint)Sid << 16 | (ushort)Tid;
+
+    public int ShownTid => SixDigits ? (int)(Whole % Digits) : Tid;
+    public int ShownSid => SixDigits ? (int)(Whole / Digits) : Sid;
+
+    /// <summary>The largest ID number that can go with the current secret ID, and the reverse: the two
+    /// together must fit in 32 bits.</summary>
+    public int MaxShownTid => !SixDigits ? ushort.MaxValue : ShownSid == uint.MaxValue / Digits ? (int)(uint.MaxValue % Digits) : (int)Digits - 1;
+    public int MaxShownSid => !SixDigits ? ushort.MaxValue : (int)(uint.MaxValue / Digits) - (ShownTid > uint.MaxValue % Digits ? 1 : 0);
+
+    public string TidText => ShownTid.ToString(SixDigits ? "000000" : "00000", CultureInfo.InvariantCulture);
+    public string SidText => ShownSid.ToString(SixDigits ? "0000" : "00000", CultureInfo.InvariantCulture);
+
+    public TrainerIds WithShownTid(int tid) => From(Math.Clamp(tid, 0, MaxShownTid), ShownSid);
+    public TrainerIds WithShownSid(int sid) => From(ShownTid, Math.Clamp(sid, 0, MaxShownSid));
+
+    private TrainerIds From(int tid, int sid)
+    {
+        if (!SixDigits) return new(tid, sid);
+        var whole = (uint)sid * Digits + (uint)tid;
+        return new((int)(whole & ushort.MaxValue), (int)(whole >> 16), true);
+    }
+
+    public override string ToString() => $"{TidText}/{SidText}";
+}
+
+public sealed record TrainerInfo(string Name, int TID, int SID, uint Money, int Gender, bool SixDigitIds = false)
+{
+    public TrainerIds Ids => new(TID, SID, SixDigitIds);
+
+    public TrainerInfo With(TrainerIds ids) => this with { TID = ids.Tid, SID = ids.Sid };
+}
+
+/// <summary>A reusable ownership identity. DisplayName labels the preset and is never written into a save.
+/// SixDigitIds is how the game it was saved from shows its IDs.</summary>
+public sealed record TrainerProfile(string Id, string DisplayName, string OriginalTrainer, int TID, int SID, int Gender, bool SixDigitIds = false)
+{
+    [JsonIgnore] public TrainerIds Ids => new(TID, SID, SixDigitIds);
+}
 
 /// <summary>Trainer-card counters with per-field support flags and storage maxima.
-/// PlayTimeHoursMax is 255 on Gen 1's one-byte counter, 65535 on later formats.</summary>
+/// PlayTimeHoursMax is 255 on Gen 1's one-byte counter, 65535 on later formats.
+/// Watts are the Pokéwalker's (HeartGold, SoulSilver) or the Wild Area's (Sword, Shield);
+/// Festival Coins are Sun/Moon's Festival Plaza; League Points and Blueberry Points are
+/// Scarlet/Violet's (the latter only once The Indigo Disk has added its block).</summary>
 public sealed record TrainerStats(
     bool SupportsPlayTime, int PlayTimeHours, int PlayTimeMinutes, int PlayTimeHoursMax,
     bool SupportsBP, int BP, int BPMax,
-    bool SupportsCoins, int Coins, int CoinsMax);
+    bool SupportsCoins, int Coins, int CoinsMax,
+    bool SupportsWatts = false, int Watts = 0, int WattsMax = 0,
+    bool SupportsFestaCoins = false, int FestaCoins = 0, int FestaCoinsMax = 0,
+    bool SupportsLeaguePoints = false, int LeaguePoints = 0, int LeaguePointsMax = 0,
+    bool SupportsBlueberryPoints = false, int BlueberryPoints = 0, int BlueberryPointsMax = 0);
 
 /// <summary>Partial trainer-stat mutation; only non-null fields apply.</summary>
 public sealed record TrainerStatsEdit(
     int? PlayTimeHours = null,
     int? PlayTimeMinutes = null,
     int? BP = null,
-    int? Coins = null);
+    int? Coins = null,
+    int? Watts = null,
+    int? FestaCoins = null,
+    int? LeaguePoints = null,
+    int? BlueberryPoints = null);
 
-/// <summary>App-owned generation preference consumed by the engine without depending on MAUI.</summary>
+/// <summary>App-owned generation preferences consumed by the engine without depending on MAUI.</summary>
 public interface IGenerationOwnershipSettings
 {
     bool UseCurrentTrainerForGeneration { get; }
+
+    /// <summary>ON (the default) lets the legalizer award every ribbon the Pokémon could have
+    /// earned; OFF keeps only the ribbons its legality requires (an event's own ribbon).</summary>
+    bool AddRibbonsToGenerated => true;
+
+    /// <summary>How created Pokémon get their IVs; perfect by default, as before.</summary>
+    GeneratedIvMode GeneratedIvs => GeneratedIvMode.Perfect;
 }
 
 public sealed record DexProgress(int Seen, int Caught, int Total);
@@ -682,6 +842,8 @@ public enum SortCriteria
     AgeOldest,
     /// <summary>Shinies first, then dex number.</summary>
     ShinyFirst,
+    /// <summary>Original trainer's name A-Z, then trainer ID, then dex number: each trainer's catches together.</summary>
+    OriginalTrainer,
 }
 
 
@@ -712,10 +874,23 @@ public sealed record EntityDetail(
     IReadOnlyList<int>? Stats = null,
     int CurrentHp = 0,
     int StatusCondition = 0,
-    SpriteTraits Traits = default)
+    SpriteTraits Traits = default,
+    string? AbilityName = null,
+    IReadOnlyList<string?>? MoveNames = null,
+    int StatusFormat = 3)
 {
+    // StatusFormat: the entity format (PKHeX's PKM.Format) that says how StatusCondition is
+    // encoded: a bitfield through Gen 4, a single status id from Gen 5 on. The ROM hack engines
+    // are all Gen 3/4 records, so the default fits them.
+    // AbilityName / MoveNames: what a ROM hack engine calls an ability or move that has no
+    // PKHeX id (Ability or MoveN is then 0), or one it cannot decode. Shown read-only in place
+    // of the id's name; null where the id says it all.
+
     /// <summary>The sprite key (gender art, Alcremie sweet, cosplay via <see cref="Traits"/>).</summary>
     public SpriteLook Look => new(Species, Form, IsShiny, Traits);
+
+    /// <summary>The party status condition, decoded for <see cref="StatusFormat"/>.</summary>
+    public PartyStatus Status => PartyStatusCodec.Decode(StatusCondition, StatusFormat);
 }
 
 /// <summary>A partial entity mutation; only non-null fields are applied.</summary>
@@ -738,5 +913,14 @@ public sealed record EntityEdit(
     int? Gender = null,
     int? Friendship = null);
 
-/// <summary>Human-readable legality result for one slot.</summary>
-public sealed record LegalityReport(bool Valid, IReadOnlyList<string> Lines);
+/// <summary>Human-readable legality result for one slot, with its checks grouped by topic.</summary>
+public sealed record LegalityReport(bool Valid, IReadOnlyList<string> Lines, IReadOnlyList<LegalityCheck>? Checks = null);
+
+/// <summary>How a legality check came out, worst last.</summary>
+public enum LegalityJudgement { Valid, Fishy, Invalid }
+
+/// <summary>
+/// One topic of the legality analysis (Encounter, PID / IVs, Moves...): its worst outcome and
+/// the reasons behind anything that is not valid.
+/// </summary>
+public sealed record LegalityCheck(string Name, LegalityJudgement Judgement, IReadOnlyList<string> Reasons);

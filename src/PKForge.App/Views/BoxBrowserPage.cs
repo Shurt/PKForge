@@ -85,13 +85,13 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
 
         _canvas = new SKCanvasView { EnableTouchEvents = true };
         _frame = new FrameInvalidator(_canvas);
-        _canvas.PaintSurface += Paint;
+        _canvas.PaintSurface += PaintGuard.Wrap("BoxBrowserPage.Paint", Paint);
         _canvas.Touch += Touch;
 
         // The PKSM box-name bar rides above the grid: cream strip, yellow chevron caps.
         // Touch mirrors the games: the chevron caps page the boxes, the name opens the box manager.
         _boxBar = new SKCanvasView { HeightRequest = 30, Margin = new Thickness(2, 0, 2, 6) };
-        _boxBar.PaintSurface += PaintBoxBar;
+        _boxBar.PaintSurface += PaintGuard.Wrap("BoxBrowserPage.PaintBoxBar", PaintBoxBar);
         var boxBarTap = new TapGestureRecognizer();
         boxBarTap.Tapped += (_, args) => TapBoxBar(args.GetPosition(_boxBar)?.X ?? _boxBar.Width / 2);
         _boxBar.GestureRecognizers.Add(boxBarTap);
@@ -99,7 +99,7 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
         // In the box manager the three cards are touch targets: neighbors browse (or swap
         // the held box), the middle card marks the box.
         _boxNeighbors = new SKCanvasView { HeightRequest = 100, IsVisible = false };
-        _boxNeighbors.PaintSurface += PaintBoxNeighbors;
+        _boxNeighbors.PaintSurface += PaintGuard.Wrap("BoxBrowserPage.PaintBoxNeighbors", PaintBoxNeighbors);
         var neighborTap = new TapGestureRecognizer();
         neighborTap.Tapped += (_, args) => TapBoxNeighbors(args.GetPosition(_boxNeighbors)?.X ?? _boxNeighbors.Width / 2);
         _boxNeighbors.GestureRecognizers.Add(neighborTap);
@@ -1491,6 +1491,12 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
     private async Task GenerateLivingDexAsync()
     {
         if (Denied(SaveAction.CreateMon)) return;
+        // The file belongs to this exact game family: Legends Arceus never gets Sword/Shield's.
+        if (_sessionsFor()?.LivingDexBundle is not { } bundleName)
+        {
+            _viewModel.Status = "There is no pre-generated living dex for this game.";
+            return;
+        }
         var confirmed = await PadMenu.ConfirmAsync(_hostGrid, "Generate living dex?",
             "This OVERWRITES every box with one legal Pokémon of every species this game supports. " +
             "The current save state is kept as a restore point. This can take several minutes.",
@@ -1502,7 +1508,7 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
         byte[]? bundle = null;
         try
         {
-            await using var stream = await FileSystem.OpenAppPackageFileAsync($"dex/dex-g{session.Generation}.bin.gz");
+            await using var stream = await FileSystem.OpenAppPackageFileAsync($"dex/{bundleName}");
             using var memory = new MemoryStream();
             await stream.CopyToAsync(memory);
             bundle = memory.ToArray();
@@ -2617,7 +2623,7 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
     }
 
     private static string ProfileSummary(TrainerProfile profile) =>
-        $"{profile.DisplayName} · {profile.OriginalTrainer} · {profile.TID}/{profile.SID} · {(profile.Gender == 1 ? "F" : "M")}";
+        $"{profile.DisplayName} · {profile.OriginalTrainer} · {profile.Ids} · {(profile.Gender == 1 ? "F" : "M")}";
 
     /// <summary>Bag: the navy inventory editor - pocket pills, item rows with count discs.</summary>
     private async Task ShowBagAsync()
@@ -5340,7 +5346,7 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
     /// lets you pick, the wrong item.
     /// </summary>
     private IReadOnlyList<string> SaveItemNames(IGameDataService data) =>
-        _sessionsFor()?.GetItemNames() is { Count: > 0 } names ? names : data.ItemNames;
+        _sessionsFor()?.GetHeldItemNames() is { Count: > 0 } names ? names : data.ItemNames;
 
     /// <summary>A name list read afresh on every lookup, for bindings made once but shown for whichever save is open.</summary>
     private sealed class LiveNames(Func<IReadOnlyList<string>> source) : IReadOnlyList<string>

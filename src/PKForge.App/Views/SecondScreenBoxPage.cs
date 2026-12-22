@@ -323,7 +323,7 @@ public sealed class SecondScreenBoxPage : ContentPage
     private View BuildOverview()
     {
         _overviewCanvas = new SKCanvasView { IsVisible = true };
-        _overviewCanvas.PaintSurface += PaintOverview;
+        _overviewCanvas.PaintSurface += PaintGuard.Wrap("SecondScreenBoxPage.PaintOverview", PaintOverview);
         return new Grid { IsVisible = false, Padding = new Thickness(14, 12), Children = { _overviewCanvas } };
     }
 
@@ -406,7 +406,7 @@ public sealed class SecondScreenBoxPage : ContentPage
     private View BuildDexView()
     {
         _dexSprite = new SKCanvasView();
-        _dexSprite.PaintSurface += PaintDexSprite;
+        _dexSprite.PaintSurface += PaintGuard.Wrap("SecondScreenBoxPage.PaintDexSprite", PaintDexSprite);
 
         // Top-left hardware charm: the blue lens and three status LEDs.
         var lens = new Ellipse { WidthRequest = 26, HeightRequest = 26, Fill = new SolidColorBrush(UiTokens.BagCyanEdge), Stroke = new SolidColorBrush(UiTokens.SelectBorder), StrokeThickness = 2 };

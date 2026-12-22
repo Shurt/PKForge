@@ -58,7 +58,7 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
 
         _canvas = new SKCanvasView { EnableTouchEvents = true };
         _frame = new FrameInvalidator(_canvas);
-        _canvas.PaintSurface += Paint;
+        _canvas.PaintSurface += PaintGuard.Wrap("BankPage.Paint", Paint);
         _canvas.Touch += Touch;
 
         // The box info panel: a maroon header strip carrying the page readout,

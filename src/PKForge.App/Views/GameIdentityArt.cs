@@ -29,7 +29,7 @@ public sealed class GameCartridgeMark : SKCanvasView
     {
         WidthRequest = 68;
         HeightRequest = 68;
-        PaintSurface += Paint;
+        PaintSurface += PaintGuard.Wrap("GameIdentityArt.Paint", Paint);
     }
 
     private void Paint(object? sender, SKPaintSurfaceEventArgs args)

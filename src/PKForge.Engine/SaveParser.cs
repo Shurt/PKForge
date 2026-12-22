@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using PKForge.Domain;
 using PKHeX.Core;
 
 namespace PKForge.Engine;
@@ -48,6 +49,20 @@ internal static class SaveParser
         return false;
     }
 
+    /// <summary>
+    /// Why bytes no parser reads were refused: a recognized hack PKForge cannot open yet
+    /// (Elite Redux, Origin HeartGold…) is named, anything else is "not a recognized save".
+    /// </summary>
+    internal static InvalidDataException NotReadable(ReadOnlySpan<byte> bytes)
+    {
+        RecognizedHacks.Hack? hack = null;
+        try { hack = RecognizedHacks.Identify(RetroArchSaveContainer.Decode(bytes)); }
+        catch (InvalidDataException) { }
+        return new InvalidDataException(hack is null
+            ? "The selected bytes are not a recognized save file."
+            : RecognizedHacks.RefusalMessage(hack));
+    }
+
     // Ruby and Sapphire have identical save layouts and no reliable version flag.
     // Only resolve an ambiguous RS save, and require a standalone name token.
     /// <summary>
@@ -58,6 +73,14 @@ internal static class SaveParser
     /// </summary>
     internal static void ApplyVersionHint(SaveFile save, string? chosenGame)
     {
+        // Gen 1 has no version byte and no per-Pokémon origin: the picked cartridge is
+        // applied in memory for this open (shelf, Pokédex origin); the file is not rewritten.
+        if (save is SAV1)
+        {
+            if (Gen1Edition(chosenGame) is { } gen1)
+                save.Version = gen1;
+            return;
+        }
         if (save is not (SAV3FRLG or SAV3RS)) return;
         var game = chosenGame?.Replace("Pokémon ", "", StringComparison.Ordinal).Trim();
         GameVersion? chosen = game switch
@@ -75,6 +98,19 @@ internal static class SaveParser
         if ((chosen ?? owned) is { } edition)
             save.Version = edition;
     }
+
+    /// <summary>
+    /// The Gen 1 cartridge the player picked (idea from community PR #60, gui-camargo).
+    /// International Blue and Japanese Green share PKHeX's GN id. File names never match.
+    /// </summary>
+    private static GameVersion? Gen1Edition(string? chosenGame) =>
+        chosenGame?.Replace("Pokémon ", "", StringComparison.Ordinal).Trim() switch
+        {
+            "Red" => GameVersion.RD,
+            "Blue (INT)" or "Green (JP)" => GameVersion.GN,
+            "Blue (JP)" => GameVersion.BU,
+            _ => null,
+        };
 
     /// <summary>
     /// The edition of a shared-layout save, read from the save's own Pokémon: every mon the
@@ -197,4 +233,14 @@ internal static class SaveParser
     /// </summary>
     internal static bool IsPokemonRadicalRed(ReadOnlySpan<byte> data) =>
         RadicalRed.RadicalRedFormat.IsRadicalRed(data);
+
+    /// <summary>The ROM-hack engine these bytes need, in the documented order (Unbound, GS
+    /// Chronicles, CFRU), or null for stock PKHeX.</summary>
+    internal static SaveFormat? HackRoute(ReadOnlySpan<byte> data)
+    {
+        if (IsPokemonUnbound(data)) return SaveFormat.Unbound;
+        if (IsPokemonGsChronicles(data)) return SaveFormat.GsChronicles;
+        if (IsPokemonRadicalRed(data)) return SaveFormat.RadicalRed;
+        return null;
+    }
 }

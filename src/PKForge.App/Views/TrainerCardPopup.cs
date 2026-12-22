@@ -25,8 +25,8 @@ public static class TrainerCardPopup
         }
 
         var name = MakeEntry(current.Name);
-        var tid = MakeEntry(current.TID.ToString(), Keyboard.Numeric);
-        var sid = MakeEntry(current.SID.ToString(), Keyboard.Numeric);
+        var tid = MakeEntry(current.Ids.TidText, Keyboard.Numeric);
+        var sid = MakeEntry(current.Ids.SidText, Keyboard.Numeric);
         var money = MakeEntry(current.Money.ToString(), Keyboard.Numeric);
         var genderIsFemale = new Switch { OnColor = UiTokens.AccentInfo, ThumbColor = UiTokens.Ink0, IsToggled = current.Gender == 1, IsEnabled = !readOnly };
 
@@ -49,7 +49,10 @@ public static class TrainerCardPopup
             if (!uint.TryParse(money.Text?.Trim(), out var moneyValue)) return;
             var trainerName = (name.Text ?? "").Trim();
             if (trainerName.Length == 0) return;
-            Close(new TrainerInfo(trainerName, tidValue, sidValue, moneyValue, genderIsFemale.IsToggled ? 1 : 0));
+            // The IDs are typed as the game shows them: six and four digits from Gen 7 on. The
+            // secret ID is cleared first so the pair that was there cannot limit the new one.
+            var ids = current.Ids.WithShownSid(0).WithShownTid(tidValue).WithShownSid(sidValue);
+            Close(current.With(ids) with { Name = trainerName, Money = moneyValue, Gender = genderIsFemale.IsToggled ? 1 : 0 });
         }
 
         var buttons = new HorizontalStackLayout { Spacing = 8, HorizontalOptions = LayoutOptions.End };

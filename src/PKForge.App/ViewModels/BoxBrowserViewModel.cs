@@ -190,7 +190,8 @@ public partial class BoxBrowserViewModel : ObservableObject, IBoxPager
             var report = _legality.Analyze(engineSession, BoxIndex, slot);
             MainThread.BeginInvokeOnMainThread(() =>
             {
-                if (SelectedSlot != slot) return;
+                // Same slot is not enough: a move reselects it with new contents meanwhile.
+                if (SelectedSlot != slot || !ReferenceEquals(Selected, detail)) return;
                 LegalityBadge = report.Valid ? "✓" : "✗";
                 LegalityText = string.Join('\n', report.Lines);
             });
@@ -222,7 +223,8 @@ public partial class BoxBrowserViewModel : ObservableObject, IBoxPager
             IsBusy = true;
             var edit = new EntityEdit(
                 Species: ParseInt(EditSpecies),
-                Nickname: EditNickname.Length == 0 ? null : EditNickname,
+                // An emptied field takes the nickname off: the Pokémon goes back to its species name.
+                Nickname: EditNickname,
                 Level: ParseInt(EditLevel),
                 Friendship: ParseInt(EditFriendship),
                 Nature: ParseInt(EditNature),
@@ -254,22 +256,31 @@ public partial class BoxBrowserViewModel : ObservableObject, IBoxPager
             }
 
             var updated = engineSession.ReadEntity(detail.Box, detail.Slot);
-            var askedAbility = ParseInt(EditAbility);
-            if (askedAbility is { } wanted && updated.Ability != wanted)
-                Status = $"Ability did not stick: asked for {wanted}, the mon holds {updated.Ability}. This is the diagnostic the developer needs.";
+            // Some formats store an ability slot rather than an ability, so a pick outside the
+            // species' own ones cannot be held. Said with the result, where the player reads it.
+            var abilityNote = ParseInt(EditAbility) is { } wanted && updated.Ability != wanted
+                ? " The ability did not stick: this game cannot store that one on this Pokémon."
+                : "";
             var index = Array.FindIndex(_slots, x => x.Box == detail.Box && x.Slot == detail.Slot);
             if (index >= 0)
                 _slots[index] = _slots[index] with { Species = updated.Species, Nickname = updated.Nickname, IsShiny = updated.IsShiny, Form = updated.Form, HeldItem = updated.HeldItem };
             OnPropertyChanged(nameof(VisibleSlots));
             SelectSlot(detail.Slot);
 
-            Status = receipt.Changed
+            Status = (receipt.Changed
                 ? $"Saved. Restore point {ShortBackupId(receipt)} · {receipt.WrittenSha256[..8]}…"
-                : "Nothing changed - no write, no restore point.";
+                : "Nothing changed - no write, no restore point.") + abilityNote;
+        }
+        catch (PKForge.Engine.NameNotStorableException refused)
+        {
+            // Refused before any field was written: the editor keeps what was typed, so the
+            // name can be corrected, and the message names the characters the game lacks.
+            Status = refused.Message;
         }
         catch (Exception error)
         {
             DiscardPartialEdits();
+            AppLog.Error("edit", "Save changes aborted", error);
             Status = $"Write aborted: {error.Message}";
         }
         finally
@@ -460,7 +471,14 @@ public partial class BoxBrowserViewModel : ObservableObject, IBoxPager
         try
         {
             IsBusy = true;
-            var outcome = await Task.Run(() => operation(engineSession));
+            // A Game Boy box is a list without gaps: whatever left it, the rest close up before the write.
+            var packed = false;
+            var outcome = await Task.Run(() =>
+            {
+                var result = operation(engineSession);
+                if (result.Success) packed = engineSession.PackListBoxes();
+                return result;
+            });
             if (!outcome.Success)
             {
                 // A refused edit (Make mine on an event gift, say) leaves the player on the same
@@ -499,6 +517,7 @@ public partial class BoxBrowserViewModel : ObservableObject, IBoxPager
                 BumpMutationGeneration();
             }
 
+            if (packed) RefreshAllSlots();
             if (refreshSlot)
             {
                 var updated = engineSession.ReadEntity(BoxIndex, slot);
@@ -771,15 +790,18 @@ public partial class BoxBrowserViewModel : ObservableObject, IBoxPager
 
     private void AfterRelease(bool released, IReadOnlyList<(int Box, int Slot)> gone)
     {
-        // The party closes up behind whoever left: the marks follow their own Pokémon, never
-        // the one that slid into a freed slot.
-        if (released) _marks.Released(gone, listBoxes: false);
+        // The party and a Game Boy box close up behind whoever left: the marks follow their own
+        // Pokémon, never the one that slid into a freed slot.
+        if (released) _marks.Released(gone, ListBoxes);
         RefreshAllSlots();
         // Marks that no longer point at a Pokémon go; the ones that stayed stay marked.
         _marks.Prune(_slots);
         OnPropertyChanged(nameof(MarkedCount));
         if (released && SelectedSlot >= 0) SelectSlot(SelectedSlot);
     }
+
+    /// <summary>The Game Boy games keep a box as a list: whatever leaves it, the rest close up.</summary>
+    private bool ListBoxes => Save?.Generation is 1 or 2;
 
     /// <summary>True when the marks would take every Pokémon out of the party.</summary>
     public bool MarksEmptyTheParty()
@@ -876,6 +898,9 @@ public partial class BoxBrowserViewModel : ObservableObject, IBoxPager
         {
             IsBusy = true;
             engineSession.MoveSlot(source.Box, source.Slot, target.Box, target.Slot);
+            // A Game Boy box closes the gap the move left: the Pokémon dropped on a far empty
+            // slot lands at the end of the list, as it would in the game's own PC.
+            var packed = engineSession.PackListBoxes();
             var candidate = engineSession.Serialize();
             var receipt = await _writer.WriteScopedAsync(session.Document.DocumentId, session.Snapshot, candidate,
                 WriteScope.Only(new SlotRef(source.Box, source.Slot), new SlotRef(target.Box, target.Slot)),
@@ -884,6 +909,12 @@ public partial class BoxBrowserViewModel : ObservableObject, IBoxPager
             {
                 _sessions.MarkWritten(session.Document.DocumentId, candidate);
                 BumpMutationGeneration();
+            }
+            if (packed)
+            {
+                RefreshAllSlots();
+                if (target.Box >= 0 && engineSession.ReadEntity(target.Box, target.Slot).IsEmpty)
+                    target = (target.Box, Math.Max(0, _slots.Count(x => x.Box == target.Box && x.Species is not null) - 1));
             }
             // Refresh both touched slots in the grid model.
             foreach (var (box, slot) in new[] { (source.Box, source.Slot), (target.Box, target.Slot) })

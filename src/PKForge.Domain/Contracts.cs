@@ -9,6 +9,9 @@ public interface ISaveEngine
 
     /// <summary>Cheap metadata probe for detection listings; null when the bytes are not a save.</summary>
     SaveDescription? TryDescribe(ReadOnlyMemory<byte> bytes, string? displayName = null);
+    /// <summary>Why <see cref="TryDescribe"/> refused these bytes, in a few words for the scan
+    /// report ("never saved in game", "not a known save size"), or null when nothing specific is known.</summary>
+    string? DescribeRejection(ReadOnlyMemory<byte> bytes) => null;
 
     /// <summary>
     /// Describes loose .pk* bytes for a bank deposit; null when unrecognizable.
@@ -34,6 +37,14 @@ public interface ISaveEngine
     /// the identity is editable afterwards. Never serialized back to any file.
     /// </summary>
     ISaveEngineSession OpenBlankSession(int generation, string? displayName = null);
+
+    /// <summary>
+    /// The blank save of <paramref name="generation"/> whose game has this species and form:
+    /// Gen 8 is Sword/Shield, Brilliant Diamond/Shining Pearl and Legends: Arceus, so a
+    /// Hisuian form opens Legends: Arceus. The main game when it has them (or none does).
+    /// </summary>
+    ISaveEngineSession OpenBlankSessionFor(int generation, int species, int form, string? displayName = null) =>
+        OpenBlankSession(generation, displayName);
 
     /// <summary>
     /// Why these bytes are risky to write back with the layout they were opened as (e.g. a
@@ -78,7 +89,7 @@ public sealed record LayoutRisk(LayoutRiskKind Kind, string Reason)
 }
 
 /// <param name="Language">The cartridge language the save records ("FR"), when it records one reliably.</param>
-public sealed record SaveDescription(string GameName, int Generation, string TrainerName, string PlayTime, string? Language = null);
+public sealed record SaveDescription(string GameName, int Generation, string TrainerName, string PlayTime, string? Language = null, int? TrainerId = null);
 
 public interface IBackupService
 {
@@ -130,6 +141,14 @@ public interface ISaveSessionService
     /// half-way, so its partial edits can never ride along with the next write.
     /// </summary>
     void RevertToBaseline();
+
+    /// <summary>
+    /// True when the live session holds edits its file does not. Implementations compare it with
+    /// the file written the same way, not with the raw file: a Game Boy cartridge leaves stale
+    /// bytes after its lists that a write tidies, so an untouched save never equals its file.
+    /// </summary>
+    bool HasUnwrittenEdits() => Current is { } opened && CurrentSession is { } live
+        && !live.Serialize().Span.SequenceEqual(opened.Snapshot.OriginalBytes.Span);
 
     /// <summary>Drops the open save: nothing stale can be written back once the file changed underneath it.</summary>
     void Close();

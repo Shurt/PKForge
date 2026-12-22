@@ -77,6 +77,7 @@ public sealed class TransferService(
             var snapshot = session.Snapshot;
             if (BankTransfers.Land(session, items, startAt, target.GameLabel, out var arrivals) is { } refusal)
                 return (TransferStep.Refused(refusal), []);
+            session.PackListBoxes(); // a Game Boy box has no gaps
             var candidate = session.Serialize();
             if (LostOnTheWay(session, candidate, target.EngineHint, target.Format) is { } lost)
                 return (TransferStep.Refused($"{target.GameLabel} would not keep them: {lost}"), []);
@@ -101,6 +102,7 @@ public sealed class TransferService(
             using var session = await OpenTargetAsync(target, CancellationToken.None).ConfigureAwait(false);
             var snapshot = session.Snapshot;
             if (BankTransfers.TakeBack(session, arrivals) is { } gone) return TransferStep.Refused(gone);
+            session.PackListBoxes();
             await WriteTargetAsync(target, snapshot, session.Serialize(), changeDescription, CancellationToken.None).ConfigureAwait(false);
             return TransferStep.Done;
         }
