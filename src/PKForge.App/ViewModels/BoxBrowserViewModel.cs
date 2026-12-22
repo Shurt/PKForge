@@ -2,6 +2,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using PKForge.App.Services;
 using PKForge.Domain;
+using PKForge.Engine;
 
 namespace PKForge.App.ViewModels;
 
@@ -362,6 +363,13 @@ public partial class BoxBrowserViewModel : ObservableObject, IBoxPager
     }
 
     /// <summary>
+    /// The open save's slots as they are now. <see cref="Save"/> is the picture taken when the
+    /// save was opened and is stale from the first write on, so whatever looks for an empty
+    /// slot asks here: a second arrival must not be given the room the first one took.
+    /// </summary>
+    public IReadOnlyList<SlotSummary> LiveSlots => _sessions.CurrentSession?.Snapshot.Slots ?? [];
+
+    /// <summary>
     /// True when the open save refuses ordinary writes (read-only identity, unconfirmed
     /// layout risk); <see cref="Status"/> then carries why. A move to another game asks
     /// this before writing the destination, so a source that cannot release the Pokémon
@@ -423,12 +431,21 @@ public partial class BoxBrowserViewModel : ObservableObject, IBoxPager
     /// a refused <paramref name="action"/> skips the operation entirely - so nothing is
     /// even staged in the live session - and shows the reason instead of writing.</summary>
     public async Task<bool> RunMutationAsync(Func<ISaveEngineSession, GenerationOutcome> operation, int slot,
+        bool refreshSlot = true, string? changeDescription = null, SaveAction action = SaveAction.EditMon) =>
+        (await RunMutationStepAsync(operation, slot, refreshSlot, changeDescription, action)).IsDone;
+
+    /// <summary>
+    /// <see cref="RunMutationAsync"/> for one side of a transfer, telling a write that did not
+    /// happen from one that may have: the other side is only undone in the first case. Once the
+    /// writer has verified the save, a failure to refresh the screen no longer counts as a failure.
+    /// </summary>
+    public async Task<TransferStep> RunMutationStepAsync(Func<ISaveEngineSession, GenerationOutcome> operation, int slot,
         bool refreshSlot = true, string? changeDescription = null, SaveAction action = SaveAction.EditMon)
     {
         if (HardcoreMode.Blocks(action, out var hardcoreStatus))
         {
             Status = hardcoreStatus;
-            return false;
+            return TransferStep.Refused(hardcoreStatus);
         }
 
         var engineSession = _sessions.CurrentSession;
@@ -436,9 +453,10 @@ public partial class BoxBrowserViewModel : ObservableObject, IBoxPager
         if (engineSession is null || session is null)
         {
             Status = "No save connected.";
-            return false;
+            return TransferStep.Refused(Status);
         }
 
+        var written = false;
         try
         {
             IsBusy = true;
@@ -455,7 +473,7 @@ public partial class BoxBrowserViewModel : ObservableObject, IBoxPager
                     SelectSlot(keepSlot);
                 }
                 Status = outcome.Message;
-                return false;
+                return TransferStep.Refused(outcome.Message);
             }
 
             var candidate = engineSession.Serialize();
@@ -474,6 +492,7 @@ public partial class BoxBrowserViewModel : ObservableObject, IBoxPager
                 receipt = await _writer.WriteAsync(session.Document.DocumentId, session.Snapshot, candidate,
                     changeDescription ?? outcome.Message);
             }
+            written = true;
             if (receipt.Changed)
             {
                 _sessions.MarkWritten(session.Document.DocumentId, candidate);
@@ -499,14 +518,20 @@ public partial class BoxBrowserViewModel : ObservableObject, IBoxPager
             Status = receipt.Changed
                 ? $"{outcome.Message} · restore point {ShortBackupId(receipt)}"
                 : $"{outcome.Message} Nothing changed - no write, no restore point.";
-            return true;
+            return TransferStep.Done;
         }
         catch (Exception error)
         {
+            AppLog.Error("edit", written ? $"Refresh after a write failed ({action})" : $"Edit aborted ({action})", error);
+            if (written)
+            {
+                RefreshFromCurrentSession();
+                Status = "Saved, but the screen could not be refreshed. Reopen the save.";
+                return TransferStep.Done;
+            }
             DiscardPartialEdits();
-            AppLog.Error("edit", $"Edit aborted ({action})", error);
             Status = $"Aborted: {error.Message}";
-            return false;
+            return TransferStep.From(error);
         }
         finally
         {
@@ -692,13 +717,15 @@ public partial class BoxBrowserViewModel : ObservableObject, IBoxPager
     /// </summary>
     public Task<bool> BulkMoveAsync(SlotRef start) => RunMutationAsync(session =>
     {
-        var targets = new Queue<SlotRef>(SlotPlanning.FreeSlotsFrom(_slots, start));
+        var targets = new Queue<SlotRef>(SlotPlanning.FreeSlotsFrom(session.Snapshot.Slots, start));
         var marked = _marks.Ordered;
         var moved = 0;
+        var leftParty = 0;
         foreach (var (box, slot) in marked)
         {
             if (!targets.TryDequeue(out var target)) break;
-            session.MoveSlot(box, slot, target.Box, target.Slot);
+            // The party closes up behind each Pokémon that leaves it (marks run in slot order).
+            session.MoveSlot(box, box == -1 ? slot - leftParty++ : slot, target.Box, target.Slot);
             moved++;
         }
         var leftBehind = marked.Count - moved;
@@ -716,21 +743,43 @@ public partial class BoxBrowserViewModel : ObservableObject, IBoxPager
     public Task<bool> BulkReleaseAsync() => BulkReleaseAsync(null);
 
     /// <summary>Releases only the given slots (or every marked mon when null). One backup, one write.</summary>
-    public Task<bool> BulkReleaseAsync(IReadOnlyList<(int Box, int Slot)>? only) => RunMutationAsync(session =>
+    public async Task<bool> BulkReleaseAsync(IReadOnlyList<(int Box, int Slot)>? only)
     {
         var targets = only ?? _marks.Ordered;
-        foreach (var (box, slot) in targets)
-            session.ReleaseSlot(box, slot);
-        return new GenerationOutcome(true, $"Released {targets.Count} Pokémon. Bye-bye!");
-    }, Math.Max(0, SelectedSlot), action: SaveAction.Release).ContinueWith(t =>
+        var released = await RunMutationAsync(session =>
+        {
+            SlotReleases.ReleaseAll(session, targets);
+            return new GenerationOutcome(true, $"Released {targets.Count} Pokémon. Bye-bye!");
+        }, Math.Max(0, SelectedSlot), refreshSlot: false, action: SaveAction.Release);
+        AfterRelease(released, targets);
+        return released;
+    }
+
+    /// <summary>
+    /// The source side of a move: empties the slots the destination now holds copies of, in one
+    /// write, but only if each still holds exactly the Pokémon that was sent.
+    /// </summary>
+    public async Task<TransferStep> ReleaseSentAsync(IReadOnlyList<TransferDeparture> departures, string changeDescription)
     {
+        var step = await RunMutationStepAsync(session => BankTransfers.Release(session, departures) is { } refusal
+                ? new GenerationOutcome(false, refusal)
+                : new GenerationOutcome(true, changeDescription),
+            Math.Max(0, SelectedSlot), refreshSlot: false, changeDescription: changeDescription, action: SaveAction.Move);
+        AfterRelease(step.IsDone, [.. departures.Select(d => (d.Slot.Box, d.Slot.Slot))]);
+        return step;
+    }
+
+    private void AfterRelease(bool released, IReadOnlyList<(int Box, int Slot)> gone)
+    {
+        // The party closes up behind whoever left: the marks follow their own Pokémon, never
+        // the one that slid into a freed slot.
+        if (released) _marks.Released(gone, listBoxes: false);
         RefreshAllSlots();
-        // Marks that no longer point at a Pokémon go; the ones that stayed (a partial
-        // transfer) stay marked so the player can see what did not make it.
+        // Marks that no longer point at a Pokémon go; the ones that stayed stay marked.
         _marks.Prune(_slots);
         OnPropertyChanged(nameof(MarkedCount));
-        return t.Result;
-    }, TaskScheduler.FromCurrentSynchronizationContext());
+        if (released && SelectedSlot >= 0) SelectSlot(SelectedSlot);
+    }
 
     /// <summary>True when the marks would take every Pokémon out of the party.</summary>
     public bool MarksEmptyTheParty()

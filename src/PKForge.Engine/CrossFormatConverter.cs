@@ -43,7 +43,7 @@ public static class CrossFormatConverter
 
         var destType = target.PKMType;
         if (source.GetType() == destType)
-            return new TransferConversion(source, false, []);
+            return SameFormat(source, target, out refusal);
 
         refusal = ExplainImpossible(source, target);
         if (refusal is not null)
@@ -52,9 +52,38 @@ public static class CrossFormatConverter
         // An official route wins whenever one exists; PKHeX already sanitizes those.
         var forward = EntityConverter.ConvertToType(source, destType, out var result);
         if (forward is not null && result is EntityConverterResult.Success or EntityConverterResult.None)
+        {
+            // PKHeX's routes keep a form the game taking it lacks (a Hisuian Zoroark into Sword or
+            // Shield). The game has no model for it: the camp and every battle freeze on it.
+            if (!target.Personal.IsPresentInGame(forward.Species, forward.Form))
+                return Downgrade(source, target, $"No official route takes it into {VersionLabel(target.Version)}, ");
             return new TransferConversion(forward, false, []);
+        }
 
         return Downgrade(source, target);
+    }
+
+    /// <summary>
+    /// Two games can share a record and not a Pokédex or its forms (Platinum's Rotom forms in
+    /// Diamond, Hoopa Unbound in X). A species the game lacks is refused; a form it lacks is
+    /// stored as the base form, and said so, because the game has no model for it.
+    /// </summary>
+    private static TransferConversion? SameFormat(PKM source, SaveFile target, out string? refusal)
+    {
+        refusal = null;
+        if (target.Personal.IsPresentInGame(source.Species, source.Form))
+            return new TransferConversion(source, false, []);
+        refusal = ExplainImpossible(source, target);
+        if (refusal is not null) return null;
+        if (!target.Personal.IsPresentInGame(source.Species, 0))
+            return new TransferConversion(source, false, []);
+        var arrived = source.Clone();
+        arrived.Form = 0;
+        if (arrived.Format >= 4) arrived.RefreshAbility(arrived.AbilityNumber >> 1);
+        arrived.ResetPartyStats();
+        arrived.RefreshChecksum();
+        return new TransferConversion(arrived, false,
+            [$"Form {source.Form} of {SpeciesLabel(source.Species)} does not exist in {VersionLabel(target.Version)}: stored as its base form."]);
     }
 
     /// <summary>
@@ -77,11 +106,11 @@ public static class CrossFormatConverter
     }
 
     [RequiresUnreferencedCode("Uses PKHeX's reflection-based property transfer.")]
-    private static TransferConversion? Downgrade(PKM source, SaveFile target)
+    private static TransferConversion? Downgrade(PKM source, SaveFile target, string? opening = null)
     {
         var warnings = new List<string>
         {
-            $"Backwards transfer (Gen {source.Format} format → Gen {target.Generation}): no official route exists, " +
+            (opening ?? $"Backwards transfer (Gen {source.Format} format → Gen {target.Generation}): no official route exists, ") +
             "so legality checkers will likely flag this Pokémon even though the game can load it.",
         };
 
@@ -136,7 +165,7 @@ public static class CrossFormatConverter
                 return;
             }
             pk.Form = 0;
-            warnings.Add($"Form {src.Form} of {SpeciesLabel(pk.Species)} does not exist in {Gen}: stored as its base form.");
+            warnings.Add($"Form {src.Form} of {SpeciesLabel(pk.Species)} does not exist in {VersionLabel(target.Version)}: stored as its base form.");
         }
 
         /// <summary>Origin game, met location, egg location and met level valid for the target structure.</summary>

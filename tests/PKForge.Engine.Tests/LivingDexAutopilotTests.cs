@@ -195,7 +195,7 @@ public sealed class LivingDexAutopilotTests : IDisposable
     }
 
     [Fact]
-    public async Task PartialWriteKeepsRecoveryBackupAndDoesNotClaimFullRollback()
+    public async Task AnUnverifiedSourceWriteKeepsTheDestinationsCopies()
     {
         var world = Build();
         var plan = Plan(world);
@@ -205,7 +205,10 @@ public sealed class LivingDexAutopilotTests : IDisposable
         var result = await world.Executor.ApplyAsync(plan, world.Saves);
 
         Assert.False(result.Committed);
-        Assert.Equal(world.DestOriginal, world.Access.Files[DestId]);
+        Assert.False(result.RolledBack);
+        // The source may have let its Pokémon go: the destination's copies could be the only ones.
+        Assert.NotEqual(world.DestOriginal, world.Access.Files[DestId]);
+        Assert.Contains("only copies", result.Summary);
         Assert.Equal(16, world.Access.Files[SourceId].Length);
         Assert.Contains("may need restoration", result.Summary);
         Assert.DoesNotContain("Every save was put back", result.Summary);

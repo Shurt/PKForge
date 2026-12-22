@@ -4,6 +4,7 @@ using PKForge.App.Theme;
 using PKForge.App.ViewModels;
 using PKForge.Chrome;
 using PKForge.Domain;
+using PKForge.Engine;
 using PKForge.Infrastructure;
 using SkiaSharp;
 using SkiaSharp.Views.Maui;
@@ -937,15 +938,16 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
     /// <summary>Keepsakes: the selection is copied, each copy landing in the first gap.</summary>
     private void DuplicateSelection(List<BankEntry> selection)
     {
-        var cloned = 0;
-        foreach (var entry in selection)
+        // One index write: every copy lands, or none does.
+        try { _bank.AddMany([.. selection.Select(e => new BankDeposit(_bank.GetData(e.Id), e.Info))]); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
-            _bank.Add(_bank.GetData(entry.Id), entry.Info);
-            cloned++;
+            _boxViewModel.Status = $"Nothing was cloned: {error.Message}";
+            return;
         }
         FinishOrganizer(selection.Count == 1
             ? $"{selection[0].Info.Nickname} cloned in the bank."
-            : $"{cloned} Pokémon cloned in the bank.");
+            : $"{selection.Count} Pokémon cloned in the bank.");
     }
 
     private async Task ReleaseSelectionAsync(List<BankEntry> selection)
@@ -961,97 +963,74 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
     }
 
     /// <summary>
-    /// Sends the whole selection to one game. The connected save takes them into its empty
-    /// slots in a single safe write; any other detected game receives them one at a time
-    /// through the transfer service, previewed once. Only mons that arrived leave the bank;
-    /// every write goes through the same validate → backup → atomic path as the boxes.
+    /// Sends the whole selection to one game, all or none: the connected save or any other
+    /// detected game takes every one in a single safe write, previewed as a whole first, and only
+    /// then does the selection leave the bank in one index write.
     /// </summary>
-    private async Task SendSelectionToGameAsync(List<BankEntry> selection)
+    private Task SendSelectionToGameAsync(List<BankEntry> selection) => SendToGameAsync(selection, keepOriginal: false);
+
+    private async Task SendToGameAsync(IReadOnlyList<BankEntry> selection, bool keepOriginal)
     {
         var services = IPlatformApplication.Current?.Services;
-        var transfer = services?.GetService<Services.TransferService>();
-        if (transfer is null) return;
+        var transfer = services?.GetService<TransferService>();
+        if (transfer is null || selection.Count == 0) return;
+        var subject = selection.Count == 1 ? selection[0].Info.Nickname : $"{selection.Count} Pokémon";
 
-        var picked = await PickDestinationAsync($"{selection.Count} selected → pick the destination");
+        var picked = await PickDestinationAsync(selection.Count == 1
+            ? $"{subject} → pick the destination" : $"{selection.Count} selected → pick the destination");
         if (picked is not { } destinationPick) return;
 
-        var sent = new List<Guid>();
-        var destination = destinationPick.Label;
-        if (destinationPick.Other is null)
+        TransferItem[] items;
+        try { items = [.. selection.Select(e => new TransferItem(_bank.GetData(e.Id), e.Info.Format, e.Info.Nickname))]; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
-            var rooms = _boxViewModel.Save?.Slots.Where(s => s.Species is null)
-                .OrderBy(s => s.Box).ThenBy(s => s.Slot).ToList();
-            if (rooms is not { Count: > 0 })
-            {
-                _boxViewModel.Status = "No empty slot in the connected game.";
-                return;
-            }
-            var open = rooms.ToArray();
-            // Same trust step as a game-to-game send: the first mon's diff and warnings
-            // (a backwards conversion lists its compromises) stand for the batch.
-            var firstPick = selection[0];
-            var connectedPreview = transfer.PreviewIntoConnected(_bank.GetData(firstPick.Id), firstPick.Info.Nickname, open[0].Box, open[0].Slot, firstPick.Info.Format);
-            if (!await Services.TransferPreviewPrompt.ConfirmAsync(_hostGrid, connectedPreview,
-                    selection.Count == 1 ? firstPick.Info.Nickname : $"{selection.Count} Pokémon", "the connected game"))
-                return;
-            var ok = await _boxViewModel.RunMutationAsync(session =>
-            {
-                var placed = 0;
-                foreach (var entry in selection)
-                {
-                    if (placed >= open.Length) break;
-                    var room = open[placed];
-                    if (!Services.TransferService.TryImport(session, room.Box, room.Slot, _bank.GetData(entry.Id), out _, entry.Info.Format)) continue;
-                    sent.Add(entry.Id);
-                    placed++;
-                }
-                return placed == 0
-                    ? new GenerationOutcome(false, "None of the selection can enter this game's format.")
-                    : new GenerationOutcome(true, $"{placed} of {selection.Count} joined the game.");
-            }, Math.Max(0, _selectedSlot), refreshSlot: false, action: SaveAction.Move);
-            if (!ok) return;
-            destination = "the connected game";
-        }
-        else
-        {
-            var target = destinationPick.Other;
-            var first = selection[0];
-            var preview = await transfer.PreviewAsync(_bank.GetData(first.Id), first.Info.Nickname, target, format: first.Info.Format);
-            if (!await Services.TransferPreviewPrompt.ConfirmAsync(_hostGrid, preview,
-                    selection.Count == 1 ? first.Info.Nickname : $"{selection.Count} Pokémon", target.GameLabel))
-                return;
-            string? stopped = null;
-            foreach (var entry in selection)
-            {
-                try
-                {
-                    var outcome = await transfer.SendToGameAsync(_bank.GetData(entry.Id), entry.Info.Nickname, target, format: entry.Info.Format);
-                    if (outcome.Success) sent.Add(entry.Id);
-                }
-                catch (Exception error)
-                {
-                    // Every mon already written to the game still leaves the bank below: no duplicates.
-                    stopped = error.Message;
-                    break;
-                }
-            }
-            if (sent.Count == 0)
-            {
-                _boxViewModel.Status = stopped is null
-                    ? $"None of the selection could enter {target.GameLabel}'s format."
-                    : $"Aborted: {stopped}";
-                return;
-            }
-            if (stopped is not null)
-            {
-                _bank.RemoveMany(sent);
-                FinishOrganizer($"{sent.Count} of {selection.Count} Pokémon left the bank for {destination}, then it stopped: {stopped}");
-                return;
-            }
+            _boxViewModel.Status = $"Nothing was sent. The bank could not read them: {error.Message}";
+            return;
         }
 
-        _bank.RemoveMany(sent);
-        FinishOrganizer($"{sent.Count} of {selection.Count} Pokémon left the bank for {destination}.");
+        var target = destinationPick.Other;
+        var destination = target?.GameLabel ?? "the connected game";
+        var preview = target is null ? await transfer.PreviewIntoConnectedAsync(items) : await transfer.PreviewAsync(items, target);
+        if (!await Services.TransferPreviewPrompt.ConfirmAsync(_hostGrid, preview, subject, destination)) return;
+
+        IReadOnlyList<TransferArrival> arrivals = [];
+        async Task<TransferStep> Write()
+        {
+            if (target is null)
+                return await _boxViewModel.RunMutationStepAsync(session =>
+                    // The free slots are read from the live session here, never from an earlier picture.
+                    BankTransfers.Land(session, items, null, destination, out arrivals) is { } refusal ? new GenerationOutcome(false, refusal)
+                    : transfer.LostOnTheWay(session, session.Serialize()) is { } lost ? new GenerationOutcome(false, $"The connected game would not keep them: {lost}")
+                    : new GenerationOutcome(true, $"{subject} joined the game."),
+                    Math.Max(0, _selectedSlot), refreshSlot: false, action: keepOriginal ? SaveAction.Duplicate : SaveAction.Move);
+            (var step, arrivals) = await transfer.SendAsync(items, target, $"{subject} arrived from the bank");
+            return step;
+        }
+        async Task<TransferStep> Undo() => target is null
+            ? await _boxViewModel.RunMutationStepAsync(session => BankTransfers.TakeBack(session, arrivals) is { } gone
+                    ? new GenerationOutcome(false, gone)
+                    : new GenerationOutcome(true, $"{subject} went back to the bank."),
+                Math.Max(0, _selectedSlot), refreshSlot: false, action: SaveAction.Move)
+            : await transfer.TakeBackAsync(target, arrivals, $"{subject} went back to the bank");
+
+        var outcome = keepOriginal
+            ? await BankTransfers.MoveAsync(items.Length, destination, Write, null, Undo)
+            : await BankTransfers.WithdrawAsync(_bank, [.. selection.Select(e => e.Id)], items, destination, Write, Undo);
+        if (target is null) _boxViewModel.RefreshAllSlots();
+        if (outcome.Success) FinishOrganizer(outcome.Message);
+        else await ReportFailedTransferAsync(outcome);
+    }
+
+    /// <summary>A transfer that did not finish keeps the marks. When a write could not be confirmed,
+    /// or both sides hold the batch, the player has something to check, so it is said in a dialog.</summary>
+    private async Task ReportFailedTransferAsync(BatchTransferOutcome outcome)
+    {
+        RefreshBoxEntries();
+        UpdatePreview();
+        _canvas.InvalidateSurface();
+        _boxViewModel.Status = outcome.Message;
+        if (outcome.Duplicated || outcome.Uncertain)
+            await PadMenu.ShowAsync(_hostGrid, "Check both places", outcome.Message, "OK");
     }
 
     /// <summary>
@@ -1501,52 +1480,7 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
         // A send leaves the bank (a move); keeping the original is a copy, which Hardcore refuses
         // here as well - the transfer service writes other games without the save-side guard.
         if (keepOriginal && await DeniedAsync(SaveAction.Duplicate)) return;
-        var services = IPlatformApplication.Current?.Services;
-        var transfer = services?.GetService<Services.TransferService>();
-        if (transfer is null) return;
-
-        var picked = await PickDestinationAsync($"{entry.Info.Nickname} → pick the destination");
-        if (picked is not { } destination) return;
-
-        var bytes = _bank.GetData(entry.Id);
-        var nickname = entry.Info.Nickname;
-        var format = entry.Info.Format;
-
-        if (destination.Other is null)
-        {
-            // The connected save goes through the live session, first empty slot of any box.
-            var landing = _boxViewModel.Save?.Slots.FirstOrDefault(s => s.Species is null);
-            if (landing is null)
-            {
-                _boxViewModel.Status = "No empty slot in the connected game.";
-                return;
-            }
-            var connectedPreview = transfer.PreviewIntoConnected(bytes, nickname, landing.Box, landing.Slot, format);
-            if (!await Services.TransferPreviewPrompt.ConfirmAsync(_hostGrid, connectedPreview, nickname, "the connected game")) return;
-            var ok = await _boxViewModel.RunMutationAsync(session =>
-                Services.TransferService.TryImport(session, landing.Box, landing.Slot, bytes, out var refusal, format)
-                    ? new GenerationOutcome(true, $"{nickname} joined the game (box {landing.Box + 1}).")
-                    : new GenerationOutcome(false, refusal ?? Services.TransferService.Refusal(bytes, nickname, session.Snapshot, "this game", format)), landing.Slot,
-                action: keepOriginal ? SaveAction.Duplicate : SaveAction.Move);
-            if (!ok) return;
-        }
-        else
-        {
-            var target = destination.Other;
-            var preview = await transfer.PreviewAsync(bytes, nickname, target, format: format);
-            if (!await Services.TransferPreviewPrompt.ConfirmAsync(_hostGrid, preview, nickname, target.GameLabel)) return;
-            var outcome = await transfer.SendToGameAsync(bytes, nickname, target, format: format);
-            _boxViewModel.Status = outcome.Message;
-            if (!outcome.Success) return;
-        }
-
-        if (!keepOriginal)
-        {
-            _bank.Remove(entry.Id);
-            RefreshBoxEntries();
-            UpdatePreview();
-        }
-        _canvas.InvalidateSurface();
+        await SendToGameAsync([entry], keepOriginal);
     }
 
     private async Task ExportAsync(BankEntry entry)

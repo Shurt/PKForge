@@ -88,6 +88,50 @@ public sealed class TransferPreviewService
         return new TransferPreview([.. Diff(before, after)], legality, lines, conversion.Warnings, conversion.Backwards);
     }
 
+    /// <summary>
+    /// The dry run of a whole batch, landing it in <paramref name="scratch"/>'s free slots exactly
+    /// as the transfer would. The first Pokémon that cannot enter refuses the batch by name. Every
+    /// warning of every Pokémon is reported (the same one once, naming whom it is about), so a
+    /// form or move lost by the fifth of ten is agreed to before anything is written.
+    /// </summary>
+    public TransferPreviewOutcome PreviewAll(ISaveEngineSession scratch, IReadOnlyList<TransferItem> items, SlotRef? startAt, string label)
+    {
+        ArgumentNullException.ThrowIfNull(scratch);
+        ArgumentNullException.ThrowIfNull(items);
+        if (items.Count == 0) return new TransferPreviewOutcome(false, "Nothing to send.");
+        var rooms = SlotPlanning.FreeSlotsFrom(scratch.Snapshot.Slots, startAt).Take(items.Count).ToArray();
+        if (rooms.Length < items.Count)
+            return new TransferPreviewOutcome(false, BankTransfers.NoRoom(label, startAt, rooms.Length, items.Count));
+
+        var previews = new List<TransferPreview>(items.Count);
+        for (var i = 0; i < items.Count; i++)
+        {
+            if (Preview(scratch, rooms[i].Box, rooms[i].Slot, items[i].Data, items[i].Format) is not { } preview)
+                return new TransferPreviewOutcome(false, BankTransfers.Refusal(scratch.Snapshot, items[i], label, null));
+            previews.Add(preview);
+        }
+        var message = $"{(items.Count == 1 ? items[0].Nickname : $"{items.Count} Pokémon")} → {label}, from box {rooms[0].Box + 1} slot {rooms[0].Slot + 1}.";
+        if (items.Count == 1) return new TransferPreviewOutcome(true, message, previews[0]);
+
+        var illegal = previews.Count(p => p.Legality == TransferLegality.Illegal);
+        var legality = illegal > 0 ? TransferLegality.Illegal
+            : previews.Any(p => p.Legality == TransferLegality.Unknown) ? TransferLegality.Unknown : TransferLegality.Legal;
+        return new TransferPreviewOutcome(true, message, new TransferPreview(
+            Gather(items, previews, p => p.Changes), legality,
+            illegal > 0 ? [$"{illegal} of {items.Count} would likely be flagged as illegal."] : previews[0].LegalityLines,
+            Gather(items, previews, p => p.Warnings), previews.Any(p => p.Backwards)));
+    }
+
+    /// <summary>The distinct lines of a batch, rarest first (what concerns one Pokémon is what the
+    /// player most needs to see), each naming the Pokémon it is about.</summary>
+    private static IReadOnlyList<string> Gather(IReadOnlyList<TransferItem> items, List<TransferPreview> previews, Func<TransferPreview, IReadOnlyList<string>> lines) =>
+    [
+        .. previews.SelectMany((preview, i) => lines(preview).Distinct().Select(line => (Line: line, items[i].Nickname)))
+            .GroupBy(x => x.Line).OrderBy(g => g.Count())
+            .Select(g => g.Count() == items.Count ? $"All {items.Count}: {g.Key}"
+                : $"{string.Join(", ", g.Take(3).Select(x => x.Nickname))}{(g.Count() > 3 ? $" and {g.Count() - 3} more" : "")}: {g.Key}"),
+    ];
+
     private TransferLegality AnalyzeLegality(SaveEngineSession session, int box, int slot, out IReadOnlyList<string> lines)
     {
         if (_legality is null)

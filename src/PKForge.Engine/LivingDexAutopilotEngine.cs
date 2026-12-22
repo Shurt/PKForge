@@ -494,12 +494,9 @@ public sealed class LivingDexExecutor(
                 progress?.Report(new LivingDexProgress(LivingDexPhase.Writing, done, total, "Filling the Bank's living dex boxes…", SaveId: LivingDexPlanner.BankId));
                 ArrangeBank(staging);
                 bankArranged = staging.BankArranges.Count > 0;
-                foreach (var add in staging.BankAdds)
-                {
-                    var entry = bank!.Add(add.Data, add.Info);
-                    bankAdded.Add(entry.Id);
-                    bank.Move(entry.Id, add.Slot.Box, add.Slot.Slot);
-                }
+                // One index write lands every add in its planned slot, or none of them.
+                bankAdded.AddRange(bank!.AddMany([.. staging.BankAdds.Select(add => new BankDeposit(add.Data, add.Info, add.Slot.Box, add.Slot.Slot))])
+                    .Select(entry => entry.Id));
                 done++;
             }
 
@@ -535,6 +532,20 @@ public sealed class LivingDexExecutor(
         catch (Exception error)
         {
             var cancelled = error is OperationCanceledException;
+            if (error is SaveWriteFailedException unverified && writingDocumentId is { } sourceId && sourceId != plan.Options.DestinationId
+                && !await StillHoldsAsync(sourceId, staging.Saves[sourceId].Original).ConfigureAwait(false))
+            {
+                // This source may already have let its Pokémon go. The destination's copies could be
+                // the only ones left, so nothing written so far is undone.
+                staging.Committed = true;
+                backups[sourceId] = unverified.BackupId;
+                var kept = $"Stopped: {error.Message} Nothing was undone, because {plan.DestinationLabel} may now hold the only copies. " +
+                    $"{staging.Saves[sourceId].Save.GameLabel} may need restoration; its restore point is preserved, and restoring it can leave duplicates.";
+                progress?.Report(new LivingDexProgress(LivingDexPhase.Finished, total, total, kept));
+                return new LivingDexRunResult(false, false, kept, [.. staging.Outcomes.Select(o => o.Status == LivingDexStepStatus.Staged
+                    ? o with { Status = LivingDexStepStatus.Failed, Message = "Unconfirmed: check both places." } : o)],
+                    backups, plan.CoveredBefore, plan.CoveredBefore, error.Message);
+            }
             var rolledBack = written.Count > 0 || bankAdded.Count > 0 || bankArranged;
             progress?.Report(new LivingDexProgress(LivingDexPhase.RollingBack, done, total, "Undoing every change…"));
             var rollbackError = await RollbackAsync(written, bankAdded, bankArranged ? staging.BankArranges : []).ConfigureAwait(false);
@@ -566,6 +577,13 @@ public sealed class LivingDexExecutor(
             + (plan.Guides > 0 ? $" {plan.TargetCount - after} left to catch." : "");
         progress?.Report(new LivingDexProgress(LivingDexPhase.Finished, total, total, line));
         return new LivingDexRunResult(true, false, line, final, backups, plan.CoveredBefore, after);
+    }
+
+    /// <summary>True only when the document provably still holds <paramref name="original"/>.</summary>
+    private async Task<bool> StillHoldsAsync(string documentId, byte[] original)
+    {
+        try { return (await access.ReadAsync(documentId, CancellationToken.None).ConfigureAwait(false)).Span.SequenceEqual(original); }
+        catch (Exception error) when (error is not OutOfMemoryException) { return false; }
     }
 
     private void ArrangeBank(LivingDexStaging staging)

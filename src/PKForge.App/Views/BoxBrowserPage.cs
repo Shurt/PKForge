@@ -3,6 +3,7 @@ using PKForge.App.Theme;
 using PKForge.App.ViewModels;
 using PKForge.Chrome;
 using PKForge.Domain;
+using PKForge.Engine;
 using PKHeX.Core;
 using SkiaSharp;
 using SkiaSharp.Views.Maui;
@@ -1230,13 +1231,13 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
 
     private const string PartyNeedsOne = "THE PARTY NEEDS ONE POKéMON - UNMARK A PARTY MEMBER";
 
-    /// <summary>Sends every marked mon to another linked game; a move releases only the mons
-    /// that actually arrived, so the ones that could not enter that format stay marked.</summary>
+    /// <summary>Sends every marked mon to another linked game, all or none: if one cannot enter
+    /// that format, nothing is written anywhere and the refusal names it.</summary>
     private async Task SendSelectionToGameAsync(bool copy)
     {
         var session = _sessionsFor();
         var picker = IPlatformApplication.Current?.Services.GetService<SavePickerViewModel>();
-        var transfer = IPlatformApplication.Current?.Services.GetService<Services.TransferService>();
+        var transfer = IPlatformApplication.Current?.Services.GetService<TransferService>();
         if (session is null || picker is null || transfer is null) return;
         // A move releases the marked mons after landing: this save must accept that write.
         if (!copy && _viewModel.OpenSaveRefusesWrites()) return;
@@ -1268,43 +1269,66 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
 
         var confirm = await PadMenu.ConfirmAsync(_hostGrid, $"{verb} selection?",
             (copy
-                ? $"Copies of {count} Pokémon join {target.GameLabel}; the originals stay here. Mons that cannot enter that format are skipped."
-                : $"{count} Pokémon will leave this save and join {target.GameLabel}. Mons that cannot enter that format stay here.")
+                ? $"Copies of {count} Pokémon join {target.GameLabel}; the originals stay here. If one cannot enter that format, none are copied."
+                : $"{count} Pokémon will leave this save and join {target.GameLabel}. If one cannot enter that format, all of them stay here.")
             + $" They land in {StartSlotPicker.Describe(targetSlots, startAt, count)}.",
             copy ? "Copy all" : "Move all");
         if (!confirm) return;
 
-        // Bulk preview: the first marked mon's conversion diff stands for the
-        // batch (per-mon prompts over N mons would be a questionnaire).
-        var marked = _viewModel.MarkedSlots.ToArray();
-        var firstExport = session.ExportSlot(marked[0].Box, marked[0].Slot);
-        var firstPreview = await transfer.PreviewAsync(firstExport.Data, firstExport.FileName, target, startAt: startAt);
-        if (!await Services.TransferPreviewPrompt.ConfirmAsync(_hostGrid, firstPreview,
-                $"1 of {count} Pokémon", target.GameLabel)) return;
-
-        var sentSlots = new List<(int Box, int Slot)>();
-        var skipped = 0;
-        foreach (var (box, markedSlot) in marked)
-        {
-            var export = session.ExportSlot(box, markedSlot);
-            // Each lands in the first free slot from the chosen start: the ones before it are taken by now.
-            var outcome = await transfer.SendToGameAsync(export.Data, export.FileName, target, startAt: startAt);
-            if (outcome.Success) sentSlots.Add((box, markedSlot));
-            else skipped++;
-        }
-        if (sentSlots.Count == 0)
-        {
-            _viewModel.Status = skipped > 0 ? $"No Pokémon could enter {target.GameLabel}'s format." : "Transfer failed.";
-            return;
-        }
-        if (!copy)
-            await _viewModel.BulkReleaseAsync(sentSlots);
-        else
+        var leaving = Departures(session, _viewModel.MarkedSlots);
+        if (await SendToOtherGameAsync(session, transfer, target, leaving, copy, startAt) && copy)
             _viewModel.ClearMarksQuietly();
-        var done = copy ? "Copied" : "Moved";
-        _viewModel.Status = skipped > 0
-            ? $"{done} {sentSlots.Count} to {target.GameLabel}; {skipped} could not enter that format" + (copy ? "." : " and stayed.")
-            : $"{done} {sentSlots.Count} Pokémon to {target.GameLabel}.";
+    }
+
+    /// <summary>A Pokémon about to leave: its slot, its exact bytes, format and name.</summary>
+    private sealed record Leaving(TransferDeparture From, TransferItem Item);
+
+    private static Leaving[] Departures(Domain.ISaveEngineSession session, IEnumerable<(int Box, int Slot)> slots) =>
+    [
+        .. slots.Select(at =>
+        {
+            var export = session.ExportSlot(at.Box, at.Slot);
+            var mon = session.ReadEntity(at.Box, at.Slot);
+            var name = string.IsNullOrWhiteSpace(mon.Nickname) ? mon.SpeciesName : mon.Nickname;
+            return new Leaving(new TransferDeparture(new SlotRef(at.Box, at.Slot), export.Data), new TransferItem(export.Data, export.Format, name));
+        }),
+    ];
+
+    /// <summary>
+    /// The preview and the all-or-none move shared by one Pokémon and a whole selection: the other
+    /// game takes the batch in one verified write, then this save lets go in one write. If this
+    /// save provably kept them, the other game gives its copies back.
+    /// </summary>
+    private async Task<bool> SendToOtherGameAsync(Domain.ISaveEngineSession session, TransferService transfer, DetectedSave target,
+        IReadOnlyList<Leaving> leaving, bool copy, SlotRef? startAt)
+    {
+        var items = leaving.Select(l => l.Item).ToArray();
+        var subject = items.Length == 1 ? items[0].Nickname : $"{items.Length} Pokémon";
+        var preview = await transfer.PreviewAsync(items, target, startAt);
+        if (!await Services.TransferPreviewPrompt.ConfirmAsync(_hostGrid, preview, subject, target.GameLabel)) return false;
+
+        IReadOnlyList<TransferArrival> arrivals = [];
+        var outcome = await BankTransfers.MoveAsync(items.Length, target.GameLabel,
+            async () =>
+            {
+                (var step, arrivals) = await transfer.SendAsync(items, target, $"{subject} arrived from a transfer", startAt);
+                return step;
+            },
+            copy ? null : () => _viewModel.ReleaseSentAsync([.. leaving.Select(l => l.From)], $"{subject} moved to {target.GameLabel}"),
+            () => transfer.TakeBackAsync(target, arrivals, $"{subject} sent back: the transfer was undone"));
+        await ReportTransferAsync(outcome);
+        return outcome.Success;
+    }
+
+    /// <summary>When a write could not be confirmed, or both sides hold the batch, the player has
+    /// something to check, so it is said in a dialog and not only on the status line.</summary>
+    private async Task ReportTransferAsync(BatchTransferOutcome outcome)
+    {
+        _viewModel.Status = outcome.Message;
+        _canvas.InvalidateSurface();
+        _boxBar.InvalidateSurface();
+        if (outcome.Duplicated || outcome.Uncertain)
+            await PadMenu.ShowAsync(_hostGrid, "Check both places", outcome.Message, "OK");
     }
 
     /// <summary>Clones every marked mon into the first free box slots. One write.</summary>
@@ -1319,7 +1343,7 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
             foreach (var source in sources)
             {
                 (int Box, int Slot)? landing = null;
-                foreach (var cand in _viewModel.Save!.Slots.Where(x => x.Box >= 0))
+                foreach (var cand in s.Snapshot.Slots.Where(x => x.Box >= 0))
                 {
                     if (used.Contains((cand.Box, cand.Slot))) continue;
                     if (!s.ReadEntity(cand.Box, cand.Slot).IsEmpty) continue; // live check: never overwrite
@@ -1341,29 +1365,42 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
         if (ok) _viewModel.ClearMarksQuietly();
     }
 
-    /// <summary>Deposits every marked mon in the Bank: the bytes are captured first, then a
-    /// move empties all the slots in one safe write before the deposits land.</summary>
+    /// <summary>Deposits every marked mon in the Bank, all or none: every one is read first, the
+    /// Bank takes them in one write, and only then does a move empty the slots in one safe save
+    /// write (a save that provably kept them gets the deposits taken back out of the Bank).</summary>
     private async Task SendSelectionToBankAsync(bool copy)
+    {
+        if (!copy && _viewModel.MarksEmptyTheParty()) { _viewModel.Status = PartyNeedsOne; return; }
+        if (await DepositAsync(_viewModel.MarkedSlots, copy) && copy) _viewModel.ClearMarksQuietly();
+    }
+
+    private async Task<bool> DepositAsync(IReadOnlyList<(int Box, int Slot)> slots, bool copy)
     {
         var session = _sessionsFor();
         var bank = IPlatformApplication.Current?.Services.GetService<IBankService>();
         var engine = IPlatformApplication.Current?.Services.GetService<ISaveEngine>();
-        if (session is null || bank is null || engine is null) return;
-        if (!copy && _viewModel.MarksEmptyTheParty()) { _viewModel.Status = PartyNeedsOne; return; }
+        if (session is null || bank is null || engine is null) return false;
+        if (!copy && _viewModel.OpenSaveRefusesWrites()) return false;
 
-        var deposits = new List<(byte[] Data, BankEntryInfo Info)>();
-        foreach (var (box, markedSlot) in _viewModel.MarkedSlots)
+        var leaving = Departures(session, slots);
+        var deposits = new List<BankDeposit>(leaving.Length);
+        foreach (var one in leaving)
         {
-            var export = session.ExportSlot(box, markedSlot);
-            var info = engine.TryDescribeEntity(export.Data, _viewModel.ConnectedName, export.Format);
-            if (info is not null) deposits.Add((export.Data, info));
+            if (engine.TryDescribeEntity(one.Item.Data, _viewModel.ConnectedName, one.Item.Format) is not { } info)
+            {
+                _viewModel.Status = $"Nothing was sent: {one.Item.Nickname} ({SlotName(one.From.Slot)}) could not be read for the Bank.";
+                return false;
+            }
+            deposits.Add(new BankDeposit(one.Item.Data, info));
         }
-        if (!copy && !await _viewModel.BulkReleaseAsync()) return;
-        foreach (var (data, info) in deposits)
-            bank.Add(data, info);
-        if (copy) _viewModel.ClearMarksQuietly();
-        _viewModel.Status = $"{(copy ? "Copied" : "Deposited")} {deposits.Count} Pokémon {(copy ? "to" : "in")} the Bank.";
+        var subject = leaving.Length == 1 ? $"{leaving[0].Item.Nickname} ({SlotName(leaving[0].From.Slot)})" : $"{leaving.Length} Pokémon";
+        var outcome = await BankTransfers.DepositAsync(bank, deposits,
+            copy ? null : () => _viewModel.ReleaseSentAsync([.. leaving.Select(l => l.From)], $"Deposit {subject} in the Bank"));
+        await ReportTransferAsync(outcome);
+        return outcome.Success;
     }
+
+    private static string SlotName(SlotRef at) => at.Box == -1 ? $"Party {at.Slot + 1}" : $"Box {at.Box + 1}, Slot {at.Slot + 1}";
 
     private async Task ReleaseSelectionAsync()
     {
@@ -3783,10 +3820,10 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
                 await EvolveSlotAsync(slot);
                 return;
             case "Send to Bank":
-                await SendToBankAsync(slot, nickname);
+                await SendToBankAsync(slot);
                 return;
             case "Copy to Bank":
-                await SendToBankAsync(slot, nickname, copyInsteadOfMove: true);
+                await SendToBankAsync(slot, copyInsteadOfMove: true);
                 return;
             case "Send to another game…":
                 await SendSlotToAnotherGameAsync(slot, nickname);
@@ -4043,9 +4080,8 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
             }
             else
             {
-                var empties = _viewModel.Save?.Slots.Where(x => x.Box >= 0 && x.Species is null)
-                    .Select(x => (x.Box, x.Slot)).Take(generated.Count).ToArray();
-                if (empties is null || empties.Length < generated.Count)
+                var empties = SlotPlanning.FreeSlotsFrom(_viewModel.LiveSlots, null).Take(generated.Count).ToArray();
+                if (empties.Length < generated.Count)
                 {
                     _viewModel.Status = $"Not enough empty box slots ({generated.Count} needed).";
                     return;
@@ -4053,7 +4089,7 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
                 var ok = await _viewModel.RunMutationAsync(s =>
                 {
                     for (var i = 0; i < generated.Count; i++)
-                        s.ImportSlot(empties[i].Box, empties[i].Slot, generated[i].Data, generated[i].Format);
+                        if (s.ReadEntity(empties[i].Box, empties[i].Slot).IsEmpty) s.ImportSlot(empties[i].Box, empties[i].Slot, generated[i].Data, generated[i].Format);
                     return new GenerationOutcome(true, $"Random team of {generated.Count} placed in the boxes.");
                 }, Math.Max(0, _viewModel.SelectedSlot), refreshSlot: false, action: SaveAction.CreateMon);
                 if (!ok) return;
@@ -4074,7 +4110,7 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
         if (copyInsteadOfMove && Denied(SaveAction.Duplicate)) return;
         var services = IPlatformApplication.Current?.Services;
         var picker = services?.GetService<SavePickerViewModel>();
-        var transfer = services?.GetService<Services.TransferService>();
+        var transfer = services?.GetService<TransferService>();
         var session = _sessionsFor();
         if (picker is null || transfer is null || session is null) return;
         // A move must be able to release the original before the destination is written.
@@ -4097,20 +4133,7 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
                 : $"{nickname} will leave this box and join {target.GameLabel} (box space permitting).", verb);
         if (!confirm) return;
 
-        var export = session.ExportSlot(_viewModel.BoxIndex, slot);
-        // Cross-generation conversions change things; the diff preview is the trust
-        // step before the write. Same-generation sends show an empty diff.
-        var preview = await transfer.PreviewAsync(export.Data, nickname, target);
-        if (!await Services.TransferPreviewPrompt.ConfirmAsync(_hostGrid, preview, nickname, target.GameLabel)) return;
-        var outcome = await transfer.SendToGameAsync(export.Data, nickname, target);
-        _viewModel.Status = outcome.Message;
-        if (!outcome.Success || copyInsteadOfMove) return;
-
-        await _viewModel.RunMutationAsync(s =>
-        {
-            s.ReleaseSlot(_viewModel.BoxIndex, slot);
-            return new GenerationOutcome(true, $"{nickname} moved to {target.GameLabel}.");
-        }, slot, action: SaveAction.Move);
+        await SendToOtherGameAsync(session, transfer, target, Departures(session, [(_viewModel.BoxIndex, slot)]), copyInsteadOfMove, null);
     }
 
     /// <summary>Writes the decrypted .pk* file and hands it to Android's share sheet.</summary>
@@ -4161,42 +4184,12 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
     /// Deposit: a copy duplicates into the vault and leaves the game untouched; a move
     /// additionally empties the game slot (one safe write, one restore point).
     /// </summary>
-    private async Task SendToBankAsync(int slot, string nickname, bool copyInsteadOfMove = false)
+    private async Task SendToBankAsync(int slot, bool copyInsteadOfMove = false)
     {
         // "Copy to Bank" duplicates (the original stays); "Send to Bank" is a move and
         // Hardcore mode keeps it, so the two paths are told apart right here.
         if (copyInsteadOfMove && Denied(SaveAction.Duplicate)) return;
-        var session = _sessionsFor();
-        var bank = IPlatformApplication.Current?.Services.GetService<IBankService>();
-        var engine = IPlatformApplication.Current?.Services.GetService<ISaveEngine>();
-        if (session is null || bank is null || engine is null) return;
-
-        var export = session.ExportSlot(_viewModel.BoxIndex, slot);
-        var info = engine.TryDescribeEntity(export.Data, _viewModel.ConnectedName, export.Format);
-        if (info is null)
-        {
-            _viewModel.Status = "Could not read this mon for the bank.";
-            return;
-        }
-
-        if (copyInsteadOfMove)
-        {
-            bank.Add(export.Data, info);
-            _viewModel.Status = $"{nickname} copied to the Bank. The original stays in the game.";
-            return;
-        }
-
-        var ok = await _viewModel.RunMutationAsync(s =>
-        {
-            s.ReleaseSlot(_viewModel.BoxIndex, slot);
-            return new GenerationOutcome(true, $"{nickname} deposited in the Bank.");
-        }, slot, changeDescription: $"Deposit {nickname} in the Bank ({(_viewModel.BoxIndex == -1 ? $"Party {slot + 1}" : $"Box {_viewModel.BoxIndex + 1}, Slot {slot + 1}")})",
-            action: SaveAction.Move);
-        if (ok)
-        {
-            bank.Add(export.Data, info);
-            _canvas.InvalidateSurface();
-        }
+        await DepositAsync([(_viewModel.BoxIndex, slot)], copyInsteadOfMove);
     }
 
     /// <summary>Release with confirmation; the pre-release state stays recoverable as a restore point.</summary>
