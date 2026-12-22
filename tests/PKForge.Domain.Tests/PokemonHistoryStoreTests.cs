@@ -55,6 +55,34 @@ public sealed class PokemonHistoryStoreTests : IDisposable
         Assert.Equal(FilePokemonHistoryStore.Serialize(merged), FilePokemonHistoryStore.Serialize(PokemonHistoryRecord.Merge(merged, mine)));
     }
 
+    [Fact]
+    public void TheDataArchiveCarriesHistoryAndMergesItOnImport()
+    {
+        var old = Path.Combine(_root, "old");
+        var here = Path.Combine(_root, "new");
+        new FilePokemonHistoryStore(Path.Combine(old, FilePokemonHistoryStore.Folder))
+            .Save(Trip(null, ["soul:a"], "White", "PK5", "Emerald", "PK3", Monday.AddDays(1), 2));
+        var local = new FilePokemonHistoryStore(Path.Combine(here, FilePokemonHistoryStore.Folder));
+        local.Save(Trip(null, ["soul:a"], "Black", "PK5", "Sapphire", "PK3", Monday, 1));
+
+        using var output = new MemoryStream();
+        var manifest = DataArchive.Export(output, old, [], "3.2.0", Monday);
+        Assert.Equal(1, manifest.ItemsIn(DataTransfer.HistorySection));
+
+        using var reader = DataArchive.Open(new MemoryStream(output.ToArray()));
+        var bank = new FileBankService(Path.Combine(here, "bank"));
+        Assert.Equal(1, DataArchive.Preview(reader, here, bank, []).HistoryNew);
+        var result = DataArchive.Restore(reader, here, bank, new JsonSaveIdentityStore(Path.Combine(here, "save-identities.json")),
+            new InjectedGiftHistory(Path.Combine(here, "injected-gifts.json")),
+            new BankBoxNames(Path.Combine(here, "bank")), new BankBoxWallpapers(Path.Combine(here, "bank")));
+
+        Assert.Equal(1, result.History);
+        var merged = Assert.Single(local.All());
+        Assert.Equal(2, merged.Trips.Count);
+        Assert.Equal("Emerald", merged.ArrivalFor("PK3")!.Game);
+        Assert.Equal(0, DataArchive.Preview(reader, here, bank, []).HistoryNew);
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);

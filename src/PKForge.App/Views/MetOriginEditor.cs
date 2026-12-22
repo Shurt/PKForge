@@ -155,6 +155,7 @@ internal sealed class EditorMenu : IPadHandler
     private readonly Grid _host;
     private readonly Grid _overlay;
     private readonly GamepadRouter? _router;
+    private readonly ScrollView _scroll;
     private int _index;
 
     /// <summary>Shows the menu inside <paramref name="host"/> and returns the chosen option or null.</summary>
@@ -205,7 +206,9 @@ internal sealed class EditorMenu : IPadHandler
         content.Children.Add(grid);
         content.Children.Add(Kit.WindowHints(("A", "Choose", () => OnPadButton(PadButton.A)), ("B", "Cancel", () => Close(null))));
 
-        var window = Kit.OverlayWindow(host, content, preferredMaxWidth: 460);
+        // The menu owns its ScrollView, so the cursor of a long list (raid dens, Hall of Fame teams) stays in view.
+        _scroll = new ScrollView { Content = content };
+        var window = Kit.OverlayWindow(host, _scroll, preferredMaxWidth: 460, scroll: false);
         _overlay = Kit.AttachOverlay(host, window, () => Close(null));
 
         Highlight(0);
@@ -231,6 +234,9 @@ internal sealed class EditorMenu : IPadHandler
         _index = Math.Clamp(index, 0, _optionViews.Count - 1);
         for (var i = 0; i < _optionViews.Count; i++)
             _optionViews[i].Selected = i == _index;
+        // The first row brings the title and message back with it.
+        if (_index == 0) _scroll.ScrollToAsync(0, 0, animated: false);
+        else _scroll.ScrollToAsync(_optionViews[_index], ScrollToPosition.MakeVisible, animated: false);
     }
 
     private void Close(string? result)

@@ -269,4 +269,47 @@ public sealed class PokemonHistoryTests
         Assert.NotNull(directory);
         return Path.Combine(directory!.FullName, "external", "PKHeX", "Tests", "PKHeX.Core.Tests", "Legality", relative);
     }
+
+    [Fact]
+    public void PalParkBringsBackThePlatinumCopy()
+    {
+        var store = new InMemoryPokemonHistoryStore();
+        var platinum = new PK4
+        {
+            Species = (ushort)Species.Shroomish,
+            CurrentLevel = 15,
+            Version = GameVersion.Pt,
+            Language = (int)LanguageID.English,
+            OriginalTrainerName = "Sof",
+            TID16 = 111,
+            SID16 = 222,
+            Ball = (byte)Ball.Poke,
+            MetLocation = 50,
+            MetLevel = 10,
+            PID = 0x0000_0BAD,
+            RibbonAbility = true,
+        };
+        platinum.Gender = EntityGender.GetFromPID(platinum.Species, platinum.PID);
+        platinum.ClearNickname();
+        platinum.SetMoves([(ushort)Move.Absorb, (ushort)Move.Tackle]);
+        platinum.RefreshAbility(0);
+        platinum.SetIVs([10, 11, 12, 13, 14, 15]);
+        platinum.ResetPartyStats();
+        platinum.RefreshChecksum();
+
+        var (inEmerald, _) = Send(platinum, GameVersion.E, store);
+        var played = Play(inEmerald, 30);
+
+        var park = Game(GameVersion.Pt, store);
+        var preview = PalParkService.Put(park, 0, PalParkSource.FromBytes(played.Data.ToArray(), "PK3"), allowNonGba: false);
+        Assert.True(preview.Allowed, preview.Refusal);
+        Assert.Contains(preview.Warnings, w => w.StartsWith("Restored from your Platinum data", StringComparison.Ordinal));
+        park.CommitHistory();
+        var migrated = PalParkService.ReadSlot((SAV4)park.SaveFile, 0);
+        Assert.True(migrated.RibbonAbility);
+        Assert.Equal(platinum.MetLocation, migrated.MetLocation);
+        Assert.Equal(GameVersion.Pt, migrated.Version);
+        Assert.Equal(30, migrated.CurrentLevel);
+        Assert.Equal(2, Assert.Single(store.All()).Trips.Count);
+    }
 }

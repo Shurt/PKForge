@@ -10,7 +10,7 @@ namespace PKForge.Domain;
 /// </summary>
 public static partial class ErrorText
 {
-    public const string Unexpected = "Something went wrong. Try again; if it keeps happening, share the logs from Help and about.";
+    public const string Unexpected = "Something went wrong. Try again; if it keeps happening, share the logs from Settings › Misc.";
     public const string NoAccess = "Android no longer lets PKForge open this file. Link its folder again from Home.";
     public const string Missing = "The file is gone: it was moved, renamed or deleted. Rescan from Home.";
     public const string Storage = "The file could not be read or written. Check the storage, then try again.";

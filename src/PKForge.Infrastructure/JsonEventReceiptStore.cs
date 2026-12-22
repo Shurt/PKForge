@@ -17,21 +17,58 @@ public sealed class JsonEventReceiptStore : IEventReceiptStore
         if (path is null || !File.Exists(path)) return;
         try
         {
-            var receipts = JsonSerializer.Deserialize<Dictionary<string, EventReceipt>>(File.ReadAllText(path))
-                ?? throw new InvalidDataException("Empty event receipt ledger.");
-            foreach (var (fingerprint, receipt) in receipts)
-            {
-                if (!EventObservationRules.IsFingerprint(fingerprint) || receipt?.SourcePaths is null
-                    || receipt.SourcePaths.Count is < 1 or > EventObservationRules.MaxMatches
-                    || receipt.SourcePaths.Any(p => p is null || !EventObservationRules.IsSourcePath(p)))
-                    throw new InvalidDataException("Invalid event receipt ledger.");
-            }
-            _receipts = receipts;
+            _receipts = Parse(File.ReadAllText(path));
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
         {
             IsAvailable = false;
         }
+    }
+
+    /// <summary>Reads a ledger, refusing one with anything malformed in it.</summary>
+    internal static Dictionary<string, EventReceipt> Parse(string json)
+    {
+        var receipts = JsonSerializer.Deserialize<Dictionary<string, EventReceipt>>(json)
+            ?? throw new InvalidDataException("Empty event receipt ledger.");
+        foreach (var (fingerprint, receipt) in receipts)
+        {
+            if (!EventObservationRules.IsFingerprint(fingerprint) || receipt?.SourcePaths is null
+                || receipt.SourcePaths.Count is < 1 or > EventObservationRules.MaxMatches
+                || receipt.SourcePaths.Any(p => p is null || !EventObservationRules.IsSourcePath(p)))
+                throw new InvalidDataException("Invalid event receipt ledger.");
+        }
+        return receipts;
+    }
+
+    /// <summary>Adds another device's receipts. A Pokémon with different sources on both sides, or
+    /// ambiguous on either, stays ambiguous. Returns how many Pokémon are new or say more now.</summary>
+    public int Merge(IReadOnlyDictionary<string, EventReceipt> other)
+    {
+        ArgumentNullException.ThrowIfNull(other);
+        lock (_gate)
+        {
+            if (!IsAvailable) throw new IOException("The event receipt ledger could not be read.");
+            var next = new Dictionary<string, EventReceipt>(_receipts, StringComparer.Ordinal);
+            var changed = 0;
+            foreach (var (fingerprint, theirs) in other)
+            {
+                var mine = next.GetValueOrDefault(fingerprint);
+                var merged = Combine(mine, theirs.SourcePaths, theirs.Ambiguous);
+                if (mine is not null && mine.Ambiguous == merged.Ambiguous && mine.SourcePaths.SequenceEqual(merged.SourcePaths)) continue;
+                next[fingerprint] = merged;
+                changed++;
+            }
+            if (changed > 0) Save(next);
+            return changed;
+        }
+    }
+
+    private static EventReceipt Combine(EventReceipt? previous, IReadOnlyList<string> sourcePaths, bool ambiguous)
+    {
+        var paths = (previous?.SourcePaths ?? []).Concat(sourcePaths)
+            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+        return new EventReceipt(paths.Take(EventObservationRules.MaxMatches).ToArray(),
+            ambiguous || previous?.Ambiguous == true || paths.Length > 1);
     }
 
     public EventReceipt? Find(string entityFingerprint)
@@ -51,28 +88,27 @@ public sealed class JsonEventReceiptStore : IEventReceiptStore
         lock (_gate)
         {
             if (!IsAvailable) throw new IOException("The event receipt ledger could not be read.");
-            var previous = _receipts.GetValueOrDefault(entityFingerprint);
-            var paths = (previous?.SourcePaths ?? []).Concat(sourcePaths)
-                .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
-            var receipt = new EventReceipt(paths.Take(EventObservationRules.MaxMatches).ToArray(),
-                previous?.Ambiguous == true || paths.Length > 1);
-            var next = new Dictionary<string, EventReceipt>(_receipts, StringComparer.Ordinal)
+            Save(new Dictionary<string, EventReceipt>(_receipts, StringComparer.Ordinal)
             {
-                [entityFingerprint] = receipt,
-            };
-            if (_path is not null)
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_path))!);
-                var temporary = _path + ".tmp";
-                var bytes = JsonSerializer.SerializeToUtf8Bytes(next);
-                using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
-                {
-                    stream.Write(bytes);
-                    stream.Flush(flushToDisk: true);
-                }
-                File.Move(temporary, _path, overwrite: true);
-            }
-            _receipts = next;
+                [entityFingerprint] = Combine(_receipts.GetValueOrDefault(entityFingerprint), sourcePaths, ambiguous: false),
+            });
         }
+    }
+
+    private void Save(Dictionary<string, EventReceipt> next)
+    {
+        if (_path is not null)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_path))!);
+            var temporary = _path + ".tmp";
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(next);
+            using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(bytes);
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(temporary, _path, overwrite: true);
+        }
+        _receipts = next;
     }
 }

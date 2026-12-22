@@ -71,6 +71,14 @@ public interface IFolderFileAccess
 
     /// <summary>Creates a file with that name in the folder, or overwrites the existing one.</summary>
     ValueTask WriteFileAsync(string treeId, string fileName, ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Creates a NEW file in the folder of the granted document <paramref name="documentId"/>,
+    /// under <paramref name="fileName"/> or a free name next to it; never overwrites. Returns
+    /// the name written. Throws <see cref="NotSupportedException"/> where that folder cannot be reached.
+    /// </summary>
+    ValueTask<string> WriteBesideAsync(string documentId, string fileName, ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("This file's folder cannot be written to.");
 }
 
 /// <summary>Scans a granted emulator folder for parseable Pokémon saves.</summary>

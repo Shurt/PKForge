@@ -56,6 +56,8 @@ public static class MauiProgram
             });
             return bank;
         });
+        builder.Services.AddSingleton(_ => new PKForge.Infrastructure.ItemBankStore(Path.Combine(FileSystem.AppDataDirectory, "item-bank")));
+        builder.Services.AddSingleton<IItemBankStore>(sp => sp.GetRequiredService<PKForge.Infrastructure.ItemBankStore>());
         builder.Services.AddSingleton<InjectedGiftHistory>(_ =>
             new InjectedGiftHistory(Path.Combine(FileSystem.AppDataDirectory, "injected-gifts.json")));
         builder.Services.AddSingleton<ISaveIdentityStore>(_ =>

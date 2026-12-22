@@ -853,6 +853,7 @@ public sealed class HomePage : ContentPage, IPadHandler
                 IconPath: "ribbons", Detail: "An event Pokémon always keeps its own."),
             new PadOption($"Generated IVs: {TrainerProfileStore.IvLabel(trainerProfiles.GeneratedIvs)}", IconPath: "stats"),
             new PadOption($"Download full sprite pack ({SpritePackDownloader.SizeHint})", IconPath: "download"),
+            new PadOption("Back up PKForge's data…", IconPath: "sdcard", Detail: "The Bank, restore points and settings, in one .zip."),
             new PadOption("Rescan games", IconPath: "refresh"),
             new PadOption("Scan report", IconPath: "report"),
             new PadOption("Share logs", IconPath: "export", Detail: "Crash reports and recent activity, to send us when something goes wrong."),
@@ -897,6 +898,9 @@ public sealed class HomePage : ContentPage, IPadHandler
                 }
                 // Called directly: the command refuses to start while an older run it owns is still pending.
                 await _viewModel.RescanAsync();
+                break;
+            case "Back up PKForge's data…":
+                await DataBackupMenu.ShowAsync(_hostGrid, text => _viewModel.Status = text, ShowLinkMenuAsync);
                 break;
             case "Share logs":
                 await ShareLogsAsync();

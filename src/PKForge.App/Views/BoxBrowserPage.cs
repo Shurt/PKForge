@@ -2378,6 +2378,8 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
         _canvas.InvalidateSurface();
     }
 
+    private const string ConvertSave = "Convert for another emulator";
+
     private async Task ShowSaveDataAsync()
     {
         var session = _sessionsFor();
@@ -2385,6 +2387,7 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
         var options = Menu(
             new PadOption("Trainer card", IconPath: "trainer"),
             new PadOption("Bag & items", IconPath: "bag"),
+            Engine.ItemBankService.IsSupported(session) ? new PadOption("Item Bank", IconPath: "storage", Detail: "Move items between games.") : null,
             new PadOption("Pokédex", IconPath: "pokedex"),
             Allowed(SaveAction.EditTrainer, new("Fashion", IconPath: "box")),
             new PadOption("Trainer records", IconPath: "records"),
@@ -2395,6 +2398,7 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
             // Viewable in Hardcore mode; each world editor refuses writes itself.
             WorldEventsMenu.HasAny(session) ? new PadOption("World & events", IconPath: "map") : null,
             new PadOption("Export modified save", IconPath: "export"),
+            new PadOption(ConvertSave, IconPath: "copy", Detail: "A copy as .sav, .srm or .dsv."),
             Engine.CheckpointSaveExport.IsSupported(session) ? new PadOption("Send to 3DS", IconPath: "link") : null,
             new PadOption("Restore points", IconPath: "history"),
             new PadOption("Close save", IconPath: "quit")).ToList();
@@ -2410,6 +2414,10 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
             case "Send to 3DS": await CheckpointTransferPage.SendAsync(_hostGrid, session); return;
             case "Close save": await Navigation.PopAsync(); return;
             case "Bag & items": await ShowBagAsync(); return;
+            case "Item Bank":
+                await ItemBankMenu.ShowAsync(_hostGrid, _viewModel, _ => Task.FromResult<ItemBankGame?>(new("this game", null)));
+                return;
+            case ConvertSave: await SaveConversionMenu.ShowAsync(_hostGrid, _viewModel); return;
             case "Grand Underground": await GrandUndergroundEditor.ShowAsync(_hostGrid, session, _viewModel); return;
             case "Compass settings": await ShowCompassSettingsAsync(session); return;
             case "Pokédex": await ShowDexMenuAsync(); return;
@@ -4461,6 +4469,8 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
         trainers.Clicked += async (_, _) => await RunSubEditorAsync(MonFieldsEditor.TrainersAsync, "Trainers updated");
         var techRecords = FocusButton(Kit.Capsule("Tech records", UiTokens.Cyan, icon: "moves"), "TECH RECORDS");
         techRecords.Clicked += async (_, _) => await RunSubEditorAsync(MonFieldsEditor.TechRecordsAsync, "Tech records updated");
+        var eggTools = FocusButton(Kit.Capsule("Egg", UiTokens.Cyan, icon: "egg"), "EGG");
+        eggTools.Clicked += async (_, _) => await RunSubEditorAsync(EggEditor.ShowAsync, "Egg updated");
 
         var lastFieldIndex = Array.FindLastIndex(EditorFocusTargets, target => target.Neighbors is null && target.View is Border);
         int IndexOfCaption(string caption) => Array.FindIndex(EditorFocusTargets, target => target.Caption == caption);
@@ -4471,7 +4481,7 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
         [
             "LEGALIZE", "MAKE MINE", "SHOWDOWN", "EXPORT .PK", "QR", "MET / ORIGIN",
             "MOVE DETAILS", "MOVE SHOP", "POTENTIAL", "COSMETICS", "AWARDS", "RIBBON ALBUM",
-            "FORM & SHINY", "TRAINERS", "TECH RECORDS",
+            "FORM & SHINY", "TRAINERS", "TECH RECORDS", "EGG",
         ];
         var actionIndices = actionCaptions.Select(IndexOfCaption).ToArray();
         var legalizeIndex = actionIndices[0];
@@ -4503,7 +4513,7 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
             RowSpacing = 6,
             Margin = new Thickness(0, 2, 0, 0),
         };
-        var actionButtons = new[] { legalize, makeMine, showdown, exportPk, qr, met, moveDetails, moveShop, potential, cosmetics, awards, ribbonAlbum, formShiny, trainers, techRecords };
+        var actionButtons = new[] { legalize, makeMine, showdown, exportPk, qr, met, moveDetails, moveShop, potential, cosmetics, awards, ribbonAlbum, formShiny, trainers, techRecords, eggTools };
         for (var i = 0; i < actionButtons.Length; i++)
         {
             var button = actionButtons[i];

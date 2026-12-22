@@ -824,6 +824,7 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
         options.Add(new PadOption("Sort the whole bank…", IconPath: "sort"));
         if (_marked.Count > 1) options.Add(new PadOption("Sort the marked into boxes…", IconPath: "sort"));
         options.Add(new PadOption("Compact the bank (close gaps)", IconPath: "compact"));
+        options.Add(new PadOption("Item Bank…", IconPath: "bag", Detail: "Items kept outside any game."));
         var boxLocked = IsLocked(_boxIndex);
         options.Add(new PadOption(boxLocked ? $"Unlock box {_boxIndex + 1:00}" : $"Lock box {_boxIndex + 1:00}", IconPath: "padlock",
             Detail: "Nothing moves in or out of a locked box."));
@@ -904,6 +905,10 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
                 return;
             case "Compact the bank (close gaps)":
                 await CompactAsync();
+                return;
+            case "Item Bank…":
+                await ItemBankMenu.ShowAsync(_hostGrid, _boxViewModel, async subtitle =>
+                    await PickDestinationAsync(subtitle, "Which game?") is { } game ? new ItemBankGame(game.Label, game.Other) : null);
                 return;
             case "Boxes…":
                 await OpenBoxOverviewAsync();
@@ -1415,7 +1420,7 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
     /// (trainer · date, then #n), and the pick resolves by position, never by a label that two
     /// saves could share. <c>Other</c> is null when the connected save was chosen.
     /// </summary>
-    private async Task<(string Label, DetectedSave? Other)?> PickDestinationAsync(string subtitle)
+    private async Task<(string Label, DetectedSave? Other)?> PickDestinationAsync(string subtitle, string title = "Send to game")
     {
         var (connectedLabel, detected) = TransferTargets();
         if (connectedLabel is null && detected.Length == 0)
@@ -1446,7 +1451,7 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
         if (connectedLabel is not null) options.Add(new PadOption(connectedLabel, IconPath: "game"));
         options.AddRange(labels.Select((label, i) => new PadOption(label, Glyph: "●",
             Accent: SaveColors.For(detected[i].Identity?.ColorKey, detected[i].Generation))));
-        var choice = await PadMenu.ShowAsync(_hostGrid, "Send to game", subtitle, options.ToArray());
+        var choice = await PadMenu.ShowAsync(_hostGrid, title, subtitle, options.ToArray());
         if (choice is null) return null;
         var index = options.FindIndex(o => o.Label == choice);
         if (connectedLabel is not null)

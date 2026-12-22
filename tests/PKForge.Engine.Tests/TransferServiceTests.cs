@@ -149,6 +149,86 @@ public sealed class TransferServiceTests
         Assert.Equal(0, _access.Writes);
     }
 
+    // ── The Item Bank through the real writer ───────────────────────────────
+
+    private const int Potion = 17;
+    private static readonly string PotionKey = ItemBankKeys.Item(Potion);
+
+    private (ItemBankStore Bank, int Held) BlackWithPotions(int count, int banked)
+    {
+        _access.Files[Doc] = Edited(s => s.SetItemCount("Medicine", Potion, count));
+        var bank = new ItemBankStore(Path.Combine(Path.GetTempPath(), "pkforge-tests", Guid.NewGuid().ToString("N")));
+        if (banked > 0) bank.Save(ItemBank.Empty.Deposit(PotionKey, "Potion", banked, "Platinum", 4));
+        return (bank, PotionsStored());
+    }
+
+    private byte[] Edited(Action<ISaveEngineSession> edit)
+    {
+        using var session = _engine.OpenSession(_access.Files[Doc]);
+        edit(session);
+        return session.Serialize().ToArray();
+    }
+
+    private int PotionsStored()
+    {
+        using var session = _engine.OpenSession(_access.Files[Doc]);
+        return session.GetBag().SelectMany(p => p.Items).Where(i => i.Id == Potion).Sum(i => i.Count);
+    }
+
+    [Fact]
+    public async Task ItemsMoveBetweenTheItemBankAndASaveOnStorage()
+    {
+        var (bank, held) = BlackWithPotions(10, banked: 0);
+        Assert.Equal(10, held);
+
+        var sent = await ItemBankTransfer.DepositAsync(bank, edit => _transfer.EditAsync(Target(), edit), "Medicine", Potion, 4);
+        Assert.True(sent.Success, sent.Message);
+        Assert.Equal((6, 4), (PotionsStored(), bank.Read().CountOf(PotionKey)));
+
+        var back = await ItemBankTransfer.WithdrawAsync(bank, edit => _transfer.EditAsync(Target(), edit), PotionKey, 3, "Potion");
+        Assert.True(back.Success, back.Message);
+        Assert.Equal((9, 1), (PotionsStored(), bank.Read().CountOf(PotionKey)));
+        Assert.Equal(9, await _transfer.ReadAsync(Target(), s => s.GetBag().SelectMany(p => p.Items).Single(i => i.Id == Potion).Count));
+    }
+
+    [Fact]
+    public async Task AnItemMoveWhoseWriteBreaksOffNeverLosesItems()
+    {
+        var (bank, _) = BlackWithPotions(10, banked: 5);
+
+        _access.BreakNextWrite = true;
+        var deposit = await ItemBankTransfer.DepositAsync(bank, edit => _transfer.EditAsync(Target(), edit), "Medicine", Potion, 4);
+        Assert.False(deposit.Success);
+        Assert.Equal(9, bank.Read().CountOf(PotionKey)); // the bag may already be short of them
+
+        _access.Files[Doc] = Black2();
+        _access.BreakNextWrite = true;
+        var withdrawal = await ItemBankTransfer.WithdrawAsync(bank, edit => _transfer.EditAsync(Target(), edit), PotionKey, 3, "Potion");
+        Assert.False(withdrawal.Success);
+        Assert.Equal(9, bank.Read().CountOf(PotionKey)); // the bag may never have got them
+    }
+
+    [Fact]
+    public async Task AnItemMoveOnASaveThatChangedMeanwhileLeavesBothSides()
+    {
+        var (bank, _) = BlackWithPotions(10, banked: 5);
+        _access.ChangeAfterFirstRead = Edited(s => s.SetItemCount("Medicine", Potion, 2));
+
+        var result = await ItemBankTransfer.DepositAsync(bank, edit => _transfer.EditAsync(Target(), edit), "Medicine", Potion, 4);
+
+        Assert.False(result.Success);
+        Assert.Equal((2, 5), (PotionsStored(), bank.Read().CountOf(PotionKey)));
+    }
+
+    [Fact]
+    public async Task TheOpenGamesBagIsNotEditedBehindItsSession()
+    {
+        await _sessions.OpenAsync(new PickedDocument(Doc, "black2.sav"));
+        var step = await _transfer.EditAsync(Target(), _ => new GenerationOutcome(true, "x"));
+        Assert.Equal(TransferStepResult.Refused, step.Result);
+        Assert.Equal(0, _access.Writes);
+    }
+
     private sealed class NullBackups : IBackupService
     {
         public ValueTask<BackupReceipt> CreateAsync(SaveSnapshot source, string? changeDescription = null, CancellationToken cancellationToken = default)

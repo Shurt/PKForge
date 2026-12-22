@@ -114,6 +114,39 @@ public sealed class TransferService(
     }
 
     /// <summary>
+    /// One edit on a game that is not open (its bag, say): read fresh, edited, written in one
+    /// verified write. The edit refuses by returning a failure, and then nothing is written.
+    /// </summary>
+    public async Task<TransferStep> EditAsync(DetectedSave target, Func<ISaveEngineSession, GenerationOutcome> edit)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(edit);
+        try
+        {
+            using var session = await OpenTargetAsync(target, CancellationToken.None).ConfigureAwait(false);
+            var snapshot = session.Snapshot;
+            if (writer.WhyWritesAreRefused(target.DocumentId, snapshot) is { } refused) return TransferStep.Refused(refused);
+            var outcome = edit(session);
+            if (!outcome.Success) return TransferStep.Refused(outcome.Message);
+            await WriteTargetAsync(target, snapshot, session.Serialize(), outcome.Message, CancellationToken.None).ConfigureAwait(false);
+            return TransferStep.Done;
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            return TransferStep.From(error);
+        }
+    }
+
+    /// <summary>Something read from a game that is not open (its bag, say), fresh from its file.</summary>
+    public async Task<T> ReadAsync<T>(DetectedSave target, Func<ISaveEngineSession, T> read, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(read);
+        using var session = await OpenTargetAsync(target, cancellationToken).ConfigureAwait(false);
+        return read(session);
+    }
+
+    /// <summary>
     /// Why the serialized save would hold fewer Pokémon than the session it came from (a box
     /// smaller than the slots it was shown with, a format that drops a record), or null when a
     /// fresh read of the bytes holds them all. Asked before writing, so a move never empties its
