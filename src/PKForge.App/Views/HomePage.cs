@@ -858,6 +858,8 @@ public sealed class HomePage : ContentPage, IPadHandler
             new PadOption("Share logs", IconPath: "export", Detail: "Crash reports and recent activity, to send us when something goes wrong."),
             new PadOption(SecondScreenMode.UserOff ? "Second screen: OFF" : "Second screen: ON", IconPath: "compact",
                 Detail: "OFF keeps PKForge on one screen, so the other stays free (an emulator, say)."),
+            new PadOption(Services.PokemonHistorySetting.IsOn ? "Pokémon History: ON" : "Pokémon History: OFF", IconPath: "history",
+                Detail: "A Pokémon back from an older game regains what it lost there."),
             new PadOption(Services.HaXMode.IsOn ? "HaX mode: ON" : "HaX mode: OFF", IconPath: "hax"),
             new PadOption(Services.HardcoreMode.IsOn ? "Hardcore mode: ON" : "Hardcore mode: OFF", IconPath: "hardcore"));
         switch (choice)
@@ -929,6 +931,9 @@ public sealed class HomePage : ContentPage, IPadHandler
                 }
                 break;
             }
+            case "Pokémon History: ON" or "Pokémon History: OFF":
+                await TogglePokemonHistoryAsync();
+                break;
             case "HaX mode: OFF":
                 var on = await PadMenu.ConfirmAsync(_hostGrid, "Turn on hax mode?",
                     "Pickers will offer every option instead of the legal subset (any ability on any mon). " +
@@ -951,6 +956,24 @@ public sealed class HomePage : ContentPage, IPadHandler
                 _viewModel.Status = "Hardcore mode is OFF.";
                 break;
         }
+    }
+
+    private async Task TogglePokemonHistoryAsync()
+    {
+        if (Services.PokemonHistorySetting.IsOn)
+        {
+            Services.PokemonHistorySetting.Set(false);
+            _viewModel.Status = "Pokémon History is OFF. What it remembered is kept.";
+            return;
+        }
+        var on = await PadMenu.ConfirmAsync(_hostGrid, "Turn on Pokémon History?",
+            "An older game can't hold everything a Pokémon has, like a Hidden Ability or ribbons. " +
+            "With Pokémon History on, the Pokémon gets it all back when it returns, " +
+            "and keeps the levels, moves and EVs it gained.",
+            "Turn on");
+        if (!on) return;
+        Services.PokemonHistorySetting.Set(true);
+        _viewModel.Status = "Pokémon History is ON.";
     }
 
     /// <summary>

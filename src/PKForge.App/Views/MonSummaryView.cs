@@ -805,7 +805,35 @@ public sealed class MonSummaryView : ContentView
         return height;
     };
 
-    private static float OriginPage(SKCanvas? c, MonSummary s, float w)
+    // Pokémon History records read for this view, by identity: one disk read per Pokémon shown.
+    private readonly Dictionary<string, PokemonHistoryRecord?> _histories = new(StringComparer.Ordinal);
+
+    private PokemonHistoryRecord? HistoryOf(MonSummary s)
+    {
+        if (s.HistoryKey is not { } key) return null;
+        if (!_histories.TryGetValue(key, out var record))
+        {
+            try { record = PokemonHistorySetting.Store.Find([key]); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { record = null; }
+            _histories[key] = record;
+        }
+        return record;
+    }
+
+    /// <summary>The games a Pokémon has travelled between (Pokémon History), newest trip first.</summary>
+    private static List<Row> HistoryRows(PokemonHistoryRecord history)
+    {
+        var rows = history.Trips.OrderByDescending(t => t.At).Take(8).Select(trip =>
+            Fact(trip.At.LocalDateTime.ToString("yyyy-MM-dd"), $"{trip.FromGame} → {trip.ToGame}",
+                trip.Restored ? $"Got its {trip.ToGame} data back" : null)).ToList();
+        if (history.Trips.Count > 8) rows.Add(Text($"And {history.Trips.Count - 8} earlier trip(s).", Pksm.InkSoft));
+        var kept = history.Departures.Select(d => d.Game).Distinct(StringComparer.Ordinal).ToList();
+        if (kept.Count > 0)
+            rows.Add(Text($"Saved copies: {string.Join("  ·  ", kept)}. Each comes back when it returns there.", Pksm.InkSoft));
+        return rows;
+    }
+
+    private float OriginPage(SKCanvas? c, MonSummary s, float w)
     {
         var accent = SummaryChrome.Accent(SummaryPage.Origin);
         var origin = new List<Row>();
@@ -842,8 +870,9 @@ public sealed class MonSummaryView : ContentView
         {
             total > 0 ? Text(string.Join("  ·  ", s.RibbonNames), Pksm.RibbonGold) : Text("No ribbons or marks yet.", Pksm.InkSoft),
         };
-        return Section(c, y, w, "Ribbons & marks", accent, ribbons,
+        y = Section(c, y, w, "Ribbons & marks", accent, ribbons,
             trailing: total > 0 ? $"{s.RibbonCount} ribbon(s) · {s.MarkCount} mark(s)" : null);
+        return HistoryOf(s) is { Trips.Count: > 0 } history ? Section(c, y, w, "History", accent, HistoryRows(history)) : y;
     }
 
     private float LegalityPage(SKCanvas? c, MonSummary s, float w)

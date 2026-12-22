@@ -323,6 +323,22 @@ public sealed class EventDatabaseService : IEventDatabaseService
         return new SlotExport(gift.Write().ToArray(), SafeName($"{gift.CardID:0000} {gift.CardTitle}") + "." + gift.Extension);
     }
 
+    public EventGift? Identify(ISaveEngineSession session, byte[] card, string fileName)
+    {
+        ArgumentNullException.ThrowIfNull(card);
+        if (GiftSave(session) is not { } save || MysteryGiftSlotService.Parse(card, fileName) is not { } gift) return null;
+        // A raw file does not carry the restrictions the embedded database keeps beside a card:
+        // match on what both have, and only when that names a single card.
+        if (ContentKey(gift) is not { } key) return null;
+        var payload = PayloadKey(key);
+        var raw = GetRawGifts(save);
+        var same = GetGifts(session).Where(g => ContentKey(raw[g.Id]) is { } other && PayloadKey(other) == payload).Take(2).ToArray();
+        return same.Length == 1 ? same[0] : null;
+    }
+
+    /// <summary>A <see cref="ContentKey"/> without the restrictions kept outside the card bytes.</summary>
+    internal static string PayloadKey(string key) => key[..key.IndexOf(':')] + key[key.LastIndexOf(':')..];
+
     public SlotExport? ExportEntity(ISaveEngineSession session, int giftId)
     {
         if (GiftSave(session) is not { } save) return null;

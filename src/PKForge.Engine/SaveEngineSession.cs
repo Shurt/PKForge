@@ -1677,6 +1677,10 @@ public sealed class SaveEngineSession : ISaveEngineSession
             refusal = "Only the transfer flow can take a Pokémon back to an older game, because it shows what the downgrade changes.";
             return null;
         }
+        HistoryTripPlan? trip = null;
+        // What a hack's record was read into is no copy it ever was: history has nothing to keep of it.
+        if (traveler?.Hack is null && HistorySource?.Invoke() is { } history)
+            (conversion, trip) = PokemonHistoryService.Apply(history, imported, conversion, _save);
         if (box == -1)
         {
             if (_save.PartyCount >= 6)
@@ -1685,11 +1689,54 @@ public sealed class SaveEngineSession : ISaveEngineSession
                 return null;
             }
             InsertParty(conversion.Entity, ImportReceived);
+            QueueHistory(trip, conversion.Entity);
             return conversion;
         }
         // Received, so the save's dex registers it the way the game would.
         _save.SetBoxSlotAtIndex(conversion.Entity, box, slot, ImportReceived);
+        QueueHistory(trip, conversion.Entity);
         return conversion;
+    }
+
+    /// <summary>
+    /// Pokémon History for this session: the store while the player has it on, else null (the
+    /// default: transfers behave exactly as without it). Imports read it to restore a Pokémon
+    /// coming back to a format it has been in; what they moved is remembered only by
+    /// <see cref="CommitHistory"/>, which the write paths call once the save is written, so a dry
+    /// run (a transfer preview, the hex editor, a refused write) never leaves a trace.
+    /// </summary>
+    public Func<IPokemonHistoryStore?>? HistorySource { get; set; }
+
+    private readonly List<(HistoryTripPlan Trip, PKM Landed)> _pendingHistory = [];
+
+    /// <summary>Holds a transfer for the history until the save that took it is written.</summary>
+    internal void QueueHistory(HistoryTripPlan? trip, PKM landed)
+    {
+        if (trip is not null) _pendingHistory.Add((trip, landed.Clone()));
+    }
+
+    /// <summary>The transfers waiting for this save's write, for tests and diagnostics.</summary>
+    internal int PendingHistoryCount => _pendingHistory.Count;
+
+    public void CommitHistory() => HoldHistory()();
+
+    public Action HoldHistory()
+    {
+        var held = _pendingHistory.ToArray();
+        _pendingHistory.Clear();
+        return () =>
+        {
+            if (held.Length == 0 || HistorySource?.Invoke() is not { } store) return;
+            var now = DateTimeOffset.Now;
+            foreach (var (trip, landed) in held)
+            {
+                try { PokemonHistoryService.Commit(store, trip, landed, now); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    // History is a keepsake: a full disk never stops the save itself from being written.
+                }
+            }
+        };
     }
 
     public TrainerInfo GetTrainer()

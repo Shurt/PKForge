@@ -62,11 +62,13 @@ public sealed class TransferHandlerTests
         Assert.Equal("Ash", arrived.OriginalTrainerName);
     }
 
-    private static SaveEngineSession Game(GameVersion version, string trainer)
+    private static SaveEngineSession Game(GameVersion version, string trainer, IPokemonHistoryStore? history = null)
     {
         var save = BlankSaveFile.Get(version, trainer, LanguageID.English);
         save.Gender = 1;
-        return new SaveEngineSession(save, null);
+        var session = new SaveEngineSession(save, null);
+        if (history is not null) session.HistorySource = () => history;
+        return session;
     }
 
     /// <summary>Imports <paramref name="mon"/> into slot 1 of <paramref name="game"/>, the way every
@@ -75,6 +77,7 @@ public sealed class TransferHandlerTests
     {
         var conversion = game.ImportSlotWithReport(0, 0, mon.Data.ToArray(), out var refusal, EntityBytes.FormatOf(mon));
         Assert.True(conversion is not null, refusal);
+        game.CommitHistory();
         return game.GetEntity(0, 0);
     }
 
@@ -100,6 +103,23 @@ public sealed class TransferHandlerTests
         Assert.Equal(1, inBlue.HandlingTrainerGender);
         Assert.Equal(1, inBlue.CurrentHandler);
         Assert.Equal("Ash", inBlue.OriginalTrainerName);
+    }
+
+    [Fact]
+    public void APokemonHistoryRestoreDoesNotBringBackTheOldHandler()
+    {
+        // Red's Sword copy is remembered when it leaves for Blue's Violet; it then comes back to
+        // Sword in Green's save, restored from that copy, which still names Red.
+        var history = new InMemoryPokemonHistoryStore();
+        var inRed = Land(Game(GameVersion.SW, "Red", history), Caught(new PK5 { Version = GameVersion.W2 }));
+        var inBlue = Land(Game(GameVersion.VL, "Blue", history), inRed);
+
+        var conversion = Game(GameVersion.SH, "Green", history).ImportSlotWithReport(0, 0, inBlue.Data.ToArray(), out var refusal, EntityBytes.FormatOf(inBlue));
+
+        Assert.True(conversion is not null, refusal);
+        Assert.Contains(conversion.Warnings, w => w.StartsWith("Restored from your", StringComparison.Ordinal));
+        Assert.Equal("Green", conversion.Entity.HandlingTrainerName);
+        Assert.Equal(1, conversion.Entity.CurrentHandler);
     }
 
     [Fact]

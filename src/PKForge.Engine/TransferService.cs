@@ -64,8 +64,9 @@ public sealed class TransferService(
     /// on) in one write, or writes nothing and says which Pokémon could not enter and why. The
     /// arrivals let <see cref="TakeBackAsync"/> undo exactly this batch. A write that could not be
     /// verified is reported as <see cref="TransferStepResult.Uncertain"/>, never as a refusal.
+    /// <c>Remember</c> records the trips in Pokémon History; the caller runs it once the move stands.
     /// </summary>
-    public async Task<(TransferStep Step, IReadOnlyList<TransferArrival> Arrivals)> SendAsync(
+    public async Task<(TransferStep Step, IReadOnlyList<TransferArrival> Arrivals, Action? Remember)> SendAsync(
         IReadOnlyList<TransferItem> items, DetectedSave target, string changeDescription,
         SlotRef? startAt = null, CancellationToken cancellationToken = default)
     {
@@ -76,17 +77,17 @@ public sealed class TransferService(
             using var session = await OpenTargetAsync(target, cancellationToken).ConfigureAwait(false);
             var snapshot = session.Snapshot;
             if (BankTransfers.Land(session, items, startAt, target.GameLabel, out var arrivals) is { } refusal)
-                return (TransferStep.Refused(refusal), []);
+                return (TransferStep.Refused(refusal), [], null);
             session.PackListBoxes(); // a Game Boy box has no gaps
             var candidate = session.Serialize();
             if (LostOnTheWay(session, candidate, target.EngineHint, target.Format) is { } lost)
-                return (TransferStep.Refused($"{target.GameLabel} would not keep them: {lost}"), []);
+                return (TransferStep.Refused($"{target.GameLabel} would not keep them: {lost}"), [], null);
             await WriteTargetAsync(target, snapshot, candidate, changeDescription, cancellationToken).ConfigureAwait(false);
-            return (TransferStep.Done, arrivals);
+            return (TransferStep.Done, arrivals, session.HoldHistory());
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
-            return (TransferStep.From(error), []);
+            return (TransferStep.From(error), [], null);
         }
     }
 

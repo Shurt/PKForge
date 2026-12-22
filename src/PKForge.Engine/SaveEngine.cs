@@ -6,6 +6,16 @@ namespace PKForge.Engine;
 /// <summary>Adapts the pinned PKHeX.Core save parser without leaking engine types.</summary>
 public sealed class SaveEngine : IFormatAwareSaveEngine
 {
+    /// <summary>Pokémon History for the sessions this engine opens: the store while the player has
+    /// it on, else null. Unset (tests, tools), transfers behave exactly as they always have.</summary>
+    public Func<IPokemonHistoryStore?>? History { get; init; }
+
+    private SaveEngineSession Attach(SaveEngineSession session)
+    {
+        session.HistorySource = History;
+        return session;
+    }
+
     static SaveEngine() => LegalityRules.Apply();
 
     /// <summary>
@@ -18,7 +28,7 @@ public sealed class SaveEngine : IFormatAwareSaveEngine
         if (format == SaveFormat.Auto) return OpenSession(bytes, displayName);
         var route = SaveParser.HackRoute(RetroArchSaveContainer.Decode(bytes.Span));
         if (format == SaveFormat.Standard && route is null)
-            return new SaveEngineSession(bytes, displayName);
+            return Attach(new SaveEngineSession(bytes, displayName));
         if (route == format)
             return OpenHack(route.Value, bytes, displayName);
         throw new InvalidDataException(
@@ -77,7 +87,7 @@ public sealed class SaveEngine : IFormatAwareSaveEngine
     {
         if (SaveParser.HackRoute(RetroArchSaveContainer.Decode(bytes.Span)) is { } route)
             return OpenHack(route, bytes, displayName);
-        return new SaveEngineSession(bytes, displayName);
+        return Attach(new SaveEngineSession(bytes, displayName));
     }
 
     private static Unbound.UnboundEngineSession OpenUnbound(ReadOnlyMemory<byte> bytes, string? displayName) =>

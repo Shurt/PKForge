@@ -1308,14 +1308,16 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
         if (!await Services.TransferPreviewPrompt.ConfirmAsync(_hostGrid, preview, subject, target.GameLabel)) return false;
 
         IReadOnlyList<TransferArrival> arrivals = [];
+        Action? remember = null; // Pokémon History: held until this save has let go too
         var outcome = await BankTransfers.MoveAsync(items.Length, target.GameLabel,
             async () =>
             {
-                (var step, arrivals) = await transfer.SendAsync(items, target, $"{subject} arrived from a transfer", startAt);
+                (var step, arrivals, remember) = await transfer.SendAsync(items, target, $"{subject} arrived from a transfer", startAt);
                 return step;
             },
             copy ? null : () => _viewModel.ReleaseSentAsync([.. leaving.Select(l => l.From)], $"{subject} moved to {target.GameLabel}"),
-            () => transfer.TakeBackAsync(target, arrivals, $"{subject} sent back: the transfer was undone"));
+            () => transfer.TakeBackAsync(target, arrivals, $"{subject} sent back: the transfer was undone"),
+            () => remember?.Invoke());
         await ReportTransferAsync(outcome);
         return outcome.Success;
     }
@@ -2420,12 +2422,12 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
             {
                 var wonderChoice = await PadMenu.ShowAsync(_hostGrid, "Wonder cards", Note(null),
                     Menu(Allowed(SaveAction.InjectEvent, new PadOption("Event gallery", IconPath: "events")),
-                        new PadOption("In-save inbox", IconPath: "inbox"),
+                        new PadOption("In-save inbox", IconPath: "inbox", Detail: "Cards the game hands out, and its received flags."),
                         Engine.KeyItemEventService.IsSupported(session) ? new PadOption("Key item events", IconPath: "key") : null,
                         Engine.SaveBlockEditorService.IsSupported(session) ? new PadOption("Save blocks", IconPath: "blocks") : null));
                 if (wonderChoice == "In-save inbox")
                 {
-                    await MysteryGiftInboxEditor.ShowAsync(_hostGrid, session);
+                    await MysteryGiftInboxEditor.ShowAsync(_hostGrid, session, _viewModel);
                     return;
                 }
                 if (wonderChoice == "Key item events")

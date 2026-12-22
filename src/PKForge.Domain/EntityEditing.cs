@@ -16,6 +16,19 @@ public interface ISaveEngineSession : IDisposable
     /// view or a write that is then refused leaves no trace anywhere.</summary>
     ReadOnlyMemory<byte> Serialize();
 
+    /// <summary>
+    /// Records what this session's transfers did in Pokémon History (when the player has it on).
+    /// Call it only once the bytes from <see cref="Serialize"/> were written; until then the trips
+    /// wait in the session, and they are dropped with it when the write is refused or discarded.
+    /// </summary>
+    void CommitHistory() { }
+
+    /// <summary>
+    /// Takes the waiting trips out of the session and returns the call that records them, for a
+    /// transfer whose write may still be taken back because the other side could not let go.
+    /// </summary>
+    Action HoldHistory() => static () => { };
+
     /// <summary>Ability ids this species/form can legally have in the open save's game.</summary>
     IReadOnlyList<int> GetAbilityChoices(int species, int form);
 
@@ -596,6 +609,9 @@ public interface IEventDatabaseService
     /// injected-history keys; null when the session is not an engine save (compatibility
     /// then can never apply and browsing stays unchanged).</summary>
     EventGiftSaveProfile? GetSaveProfile(ISaveEngineSession session);
+    /// <summary>The gallery card a gift file is (same card bytes and restrictions), so a card added
+    /// from a file is tracked like one picked from the gallery; null when the gallery lacks it.</summary>
+    EventGift? Identify(ISaveEngineSession session, byte[] card, string fileName) => null;
 }
 
 /// <summary>One distributable wondercard. Id is the receive index into the open save's

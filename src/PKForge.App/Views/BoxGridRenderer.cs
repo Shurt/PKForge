@@ -227,13 +227,19 @@ public static class BoxGridRenderer
     /// <summary>The release-lock badge: gold plate with the padlock glyph, bottom-right.</summary>
     private static void DrawLockBadge(SKCanvas canvas, SKRect rect, float cell)
     {
-        _lockIcon ??= SKBitmap.Decode(PksmIcons.GetPng("padlock", PksmIcons.White));
-        if (_lockIcon is null) return;
         var pad = cell * 0.05f;
         var size = cell * 0.26f;
         var dest = new SKRect(rect.Right - pad - size, rect.Bottom - pad - size, rect.Right - pad, rect.Bottom - pad);
         using var gold = new SKPaint { Color = UiTokens.SkShinyGold, IsAntialias = true };
         canvas.DrawRoundRect(SKRect.Inflate(dest, size * 0.16f, size * 0.16f), size * 0.22f, size * 0.22f, gold);
+        DrawPadlock(canvas, dest);
+    }
+
+    /// <summary>The bare padlock glyph, for a locked box's header or card.</summary>
+    public static void DrawPadlock(SKCanvas canvas, SKRect dest)
+    {
+        _lockIcon ??= SKBitmap.Decode(PksmIcons.GetPng("padlock", PksmIcons.White));
+        if (_lockIcon is null) return;
         using var image = SKImage.FromBitmap(_lockIcon);
         canvas.DrawImage(image, dest, SpriteSampling);
     }

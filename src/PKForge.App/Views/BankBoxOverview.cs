@@ -7,13 +7,17 @@ using SkiaSharp.Views.Maui.Controls;
 
 namespace PKForge.App.Views;
 
+/// <summary>What the overview closed on: the box to open, and the group the player was
+/// looking at (null for all boxes), which L/R on the Bank page then stay within.</summary>
+public sealed record BankOverviewResult(int Box, string? Group);
+
 /// <summary>
 /// Every Bank box at a glance: a grid of live box cards (wallpaper, name, every Pokémon).
 /// Pick a box up and carry it (Y, or a long press), and the others slide aside to show where
-/// it lands; switch to swap to trade two boxes instead. Rename, wallpaper, insert and delete
-/// from the box menu (X). Every change is one Bank write through
-/// <see cref="BankPage.ApplyBoxRemap"/>, so names, wallpapers, marks and the living dex region
-/// always follow their box.
+/// it lands; switch to swap to trade two boxes instead. Rename, wallpaper, lock, group, insert and
+/// delete from the box menu (X); SELECT shows one group at a time. Every change is one Bank write through
+/// <see cref="BankPage.ApplyBoxRemap"/>, so names, wallpapers, locks, groups, marks and the living dex
+/// region always follow their box.
 /// </summary>
 public sealed class BankBoxOverview : IPadPagingHandler
 {
@@ -23,7 +27,7 @@ public sealed class BankBoxOverview : IPadPagingHandler
 
     private enum Carry { None, Move, Swap }
 
-    private readonly TaskCompletionSource<int?> _result = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<BankOverviewResult?> _result = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly BankPage _page;
     private readonly Grid _host;
     private readonly Grid _overlay;
@@ -43,6 +47,10 @@ public sealed class BankBoxOverview : IPadPagingHandler
     private readonly Spring _cursorY = new(0);
 
     private BankEntry?[][] _boxes = [];
+    private IReadOnlySet<int> _locked = new HashSet<int>();
+    private IReadOnlyList<BankBoxGroup> _groups = [];
+    private string? _view; // null: all boxes; else one group, the others dimmed
+    private string _status = "";
     private int _cursor;
     private int? _held;
     private Carry _carry;
@@ -59,10 +67,10 @@ public sealed class BankBoxOverview : IPadPagingHandler
     private float _scrollStart;
     private IDispatcherTimer? _longPress;
 
-    public static Task<int?> ShowAsync(BankPage page, Grid host, IBankService bank, ISpriteService sprites, int currentBox) =>
-        new BankBoxOverview(page, host, bank, sprites, currentBox)._result.Task;
+    public static Task<BankOverviewResult?> ShowAsync(BankPage page, Grid host, IBankService bank, ISpriteService sprites, int currentBox, string? group) =>
+        new BankBoxOverview(page, host, bank, sprites, currentBox, group)._result.Task;
 
-    private BankBoxOverview(BankPage page, Grid host, IBankService bank, ISpriteService sprites, int currentBox)
+    private BankBoxOverview(BankPage page, Grid host, IBankService bank, ISpriteService sprites, int currentBox, string? group)
     {
         _page = page;
         _host = host;
@@ -91,6 +99,7 @@ public sealed class BankBoxOverview : IPadPagingHandler
             else Close(null);
         });
 
+        _view = group;
         Reload();
         _cursor = Math.Clamp(currentBox, 0, _boxes.Length - 1);
         for (var box = 0; box < _cards.Count; box++) _cards[box].Appear.Snap(1);
@@ -111,6 +120,9 @@ public sealed class BankBoxOverview : IPadPagingHandler
             if ((uint)entry.Box < (uint)count && (uint)entry.Slot < Slots) boxes[entry.Box][entry.Slot] = entry;
         }
         _boxes = boxes;
+        _locked = _bank.LockedBoxes;
+        _groups = _bank.BoxGroups;
+        if (_view is not null && !BankBoxGroups.Exists(_groups, _view)) _view = null;
         ClearCardCache();
 
         var cards = new (Spring, Spring, Spring)?[count];
@@ -128,6 +140,11 @@ public sealed class BankBoxOverview : IPadPagingHandler
         }
         _cursor = Math.Clamp(_cursor, 0, count - 1);
     }
+
+    /// <summary>The group <paramref name="box"/> is in (null: no group).</summary>
+    private string? GroupOf(int box) => BankBoxGroups.GroupOf(_groups, box);
+
+    private bool InView(int box) => _view is null || string.Equals(GroupOf(box), _view, StringComparison.OrdinalIgnoreCase);
 
     private int Occupied(int box) => _boxes[box].Count(e => e is not null);
 
@@ -221,10 +238,14 @@ public sealed class BankBoxOverview : IPadPagingHandler
                 return true;
             case PadButton.X:
                 if (_held is not null) ToggleCarryMode();
-                else _ = BoxMenuAsync();
+                else if (InView(_cursor)) _ = BoxMenuAsync();
+                else _ = GroupMenuAsync(null); // a dimmed box: the menu is the shown group's own
+                return true;
+            case PadButton.Select:
+                if (_held is null) CycleView();
                 return true;
             case PadButton.Start:
-                if (_held is null) _ = AddBoxAsync(_boxes.Length);
+                if (_held is null) _ = AddBoxAsync(_boxes.Length, _view);
                 return true;
             case PadButton.B:
                 if (_held is not null) CancelCarry();
@@ -235,8 +256,36 @@ public sealed class BankBoxOverview : IPadPagingHandler
         }
     }
 
+    /// <summary>SELECT: all boxes, then each group alone, then all boxes again.</summary>
+    private void CycleView()
+    {
+        if (_groups.Count == 0)
+        {
+            _status = "No groups yet: make one from a box's menu (X).";
+            _frame.Request();
+            return;
+        }
+        string?[] views = [null, .. _groups.Select(g => g.Name)];
+        var at = Array.FindIndex(views, v => string.Equals(v, _view, StringComparison.OrdinalIgnoreCase));
+        _view = views[(at + 1) % views.Length];
+        _status = "";
+        if (_view is not null && BankBoxGroups.Members(_groups, _view) is { Count: > 0 } members && !members.Contains(_cursor))
+            _cursor = Math.Clamp(members[0], 0, _boxes.Length - 1);
+        Retarget();
+        _frame.Request();
+    }
+
     private void MoveCursor(int delta)
     {
+        _status = "";
+        // Left/right within a group's view step through its boxes, as L/R then do on the Bank page.
+        if (_held is null && _view is not null && Math.Abs(delta) == 1
+            && BankBoxGroups.Step(BankBoxGroups.Members(_groups, _view), _cursor, delta) is { } member)
+        {
+            _cursor = Math.Clamp(member, 0, _boxes.Length - 1);
+            Retarget();
+            return;
+        }
         var target = _cursor + delta;
         if (Math.Abs(delta) == 1)
             target = (target + _boxes.Length) % _boxes.Length; // left/right wrap through the whole bank
@@ -283,23 +332,27 @@ public sealed class BankBoxOverview : IPadPagingHandler
     {
         var box = _cursor;
         var count = Occupied(box);
+        var locked = _locked.Contains(box);
+        var group = GroupOf(box);
         var options = new List<PadOption>
         {
             new("Open this box", IconPath: "box"),
             new("Pick it up to move it", IconPath: "move"),
             new("Rename…", IconPath: "rename"),
             new("Wallpaper…", IconPath: "fashion"),
+            new(locked ? "Unlock this box" : "Lock this box", IconPath: "padlock", Detail: "Nothing moves in or out of a locked box."),
+            new("Group…", IconPath: "blocks", Detail: group is null ? "In no group." : $"In {group}."),
             new("Insert a new box before it", IconPath: "create"),
             new("Insert a new box after it", IconPath: "create"),
         };
-        if (_boxes.Length > 1) options.Add(new PadOption("Delete this box…", IconPath: "delete"));
+        if (_boxes.Length > 1 && !locked) options.Add(new PadOption("Delete this box…", IconPath: "delete"));
 
         _busy = true;
         string? choice;
         try
         {
             choice = await PadMenu.ShowAsync(_host, BankBoxDecor.Label(box),
-                count == 0 ? "Empty box." : $"{count} / {Slots} Pokémon.", [.. options]);
+                (count == 0 ? "Empty box." : $"{count} / {Slots} Pokémon.") + (locked ? " Locked." : ""), [.. options]);
         }
         finally { _busy = false; }
 
@@ -317,11 +370,18 @@ public sealed class BankBoxOverview : IPadPagingHandler
             case "Wallpaper…":
                 await RunAsync(() => _page.PickWallpaperAsync(box));
                 return;
+            case "Lock this box" or "Unlock this box":
+                await RunAsync(() => Task.FromResult(_page.ToggleBoxLock(box)));
+                _status = _page.StatusText;
+                return;
+            case "Group…":
+                await GroupMenuAsync(box);
+                return;
             case "Insert a new box before it":
-                await AddBoxAsync(box);
+                await AddBoxAsync(box, group);
                 return;
             case "Insert a new box after it":
-                await AddBoxAsync(box + 1);
+                await AddBoxAsync(box + 1, group);
                 _cursor = box + 1;
                 Retarget();
                 return;
@@ -331,6 +391,112 @@ public sealed class BankBoxOverview : IPadPagingHandler
                 Retarget();
                 return;
         }
+    }
+
+    /// <summary>
+    /// The group menu for <paramref name="box"/> (or for the group on screen when null): put
+    /// the box in a group, take it out, make a group, rename or delete one. A group is only a
+    /// label over boxes: deleting one never moves or deletes a box or a Pokémon.
+    /// </summary>
+    private async Task GroupMenuAsync(int? box)
+    {
+        var current = box is { } b ? GroupOf(b) : _view;
+        var options = new List<PadOption>();
+        var putIn = new Dictionary<string, string>();
+        if (box is not null)
+        {
+            foreach (var group in _groups.Where(g => !string.Equals(g.Name, current, StringComparison.OrdinalIgnoreCase)))
+            {
+                var label = $"Put it in {group.Name}";
+                if (putIn.TryAdd(label, group.Name))
+                    options.Add(new PadOption(label, IconPath: "move", Detail: $"{group.Boxes.Count} box{(group.Boxes.Count == 1 ? "" : "es")}."));
+            }
+            options.Add(new PadOption("New group with this box…", IconPath: "create"));
+            if (current is not null) options.Add(new PadOption($"Take it out of {current}", IconPath: "back"));
+        }
+        else options.Add(new PadOption("New group…", IconPath: "create"));
+        if (current is not null)
+        {
+            options.Add(new PadOption($"Rename {current}…", IconPath: "rename"));
+            options.Add(new PadOption($"Delete the group {current}…", IconPath: "delete",
+                Detail: "The boxes and their Pokémon stay."));
+        }
+
+        _busy = true;
+        string? choice;
+        try
+        {
+            choice = await PadMenu.ShowAsync(_host, box is { } shown ? $"Group · {BankBoxDecor.Label(shown)}" : $"Group · {current}",
+                current is null ? "In no group yet." : $"In {current}.", [.. options]);
+        }
+        finally { _busy = false; }
+        if (choice is null) return;
+
+        if (putIn.TryGetValue(choice, out var into) && box is { } moving)
+        {
+            Apply(groups => BankBoxGroups.Assign(groups, moving, into), $"{BankBoxDecor.Label(moving)} is in {into} now.");
+            return;
+        }
+        if (choice.StartsWith("New group", StringComparison.Ordinal))
+        {
+            var name = await AskNameAsync("New group", "");
+            if (name is null) return;
+            Apply(groups => box is { } member ? BankBoxGroups.Create(groups, name, member) : BankBoxGroups.Create(groups, name),
+                box is null ? $"Group {name} made." : $"Group {name} made with {BankBoxDecor.Label(box.Value)}.");
+            return;
+        }
+        if (current is null) return;
+        if (choice.StartsWith("Take it out", StringComparison.Ordinal) && box is { } leaving)
+        {
+            Apply(groups => BankBoxGroups.Assign(groups, leaving, null), $"{BankBoxDecor.Label(leaving)} left {current}.");
+            return;
+        }
+        if (choice.StartsWith("Rename", StringComparison.Ordinal))
+        {
+            var name = await AskNameAsync($"Rename {current}", current);
+            if (name is null) return;
+            var renamed = BankBoxGroups.Clean(name);
+            if (Apply(groups => BankBoxGroups.Rename(groups, current, renamed), $"{current} is now {renamed}.")
+                && string.Equals(_view, current, StringComparison.OrdinalIgnoreCase))
+                _view = renamed;
+            return;
+        }
+        if (choice.StartsWith("Delete the group", StringComparison.Ordinal))
+        {
+            _busy = true;
+            bool sure;
+            try
+            {
+                sure = await PadMenu.ConfirmAsync(_host, $"Delete the group {current}?",
+                    "The boxes and their Pokémon stay.", "Delete group");
+            }
+            finally { _busy = false; }
+            if (!sure) return;
+            if (Apply(groups => BankBoxGroups.Delete(groups, current), $"Group {current} deleted.")
+                && string.Equals(_view, current, StringComparison.OrdinalIgnoreCase))
+                _view = null;
+        }
+    }
+
+    private async Task<string?> AskNameAsync(string title, string current)
+    {
+        _busy = true;
+        try
+        {
+            var name = await TextPopup.ShowLineAsync(_host, title, $"Up to {BankBoxGroups.MaxNameLength} characters, like Shiny or Living dex", current);
+            name = name is null ? null : BankBoxGroups.Clean(name);
+            return string.IsNullOrEmpty(name) ? null : name;
+        }
+        finally { _busy = false; }
+    }
+
+    private bool Apply(Func<IReadOnlyList<BankBoxGroup>, IReadOnlyList<BankBoxGroup>> change, string done)
+    {
+        var ok = _page.ChangeGroups(change, done);
+        _status = ok ? done : _page.StatusText;
+        Reload();
+        _frame.Request();
+        return ok;
     }
 
     private async Task<bool> RunAsync(Func<Task<bool>> action, BankBoxRemap? remap = null)
@@ -346,11 +512,13 @@ public sealed class BankBoxOverview : IPadPagingHandler
         finally { _busy = false; }
     }
 
-    private Task AddBoxAsync(int at)
+    /// <summary>A new empty box at <paramref name="at"/>, joining the group of the box it was put beside.</summary>
+    private Task AddBoxAsync(int at, string? group)
     {
         var remap = BankBoxRemap.Insert(_boxes.Length, at);
         if (_page.ApplyBoxRemap(remap))
         {
+            if (group is not null) _page.ChangeGroups(groups => BankBoxGroups.Assign(groups, at, group), null);
             Reload(remap);
             _cursor = at;
         }
@@ -364,7 +532,7 @@ public sealed class BankBoxOverview : IPadPagingHandler
         ClearCardCache();
         _router?.Remove(this);
         _host.Remove(_overlay);
-        _result.TrySetResult(box);
+        _result.TrySetResult(box is { } opened ? new BankOverviewResult(opened, InView(opened) ? _view : null) : null);
     }
 
     // ── Touch ──────────────────────────────────────────────────────────────
@@ -501,11 +669,14 @@ public sealed class BankBoxOverview : IPadPagingHandler
         var total = _boxes.Sum(b => b.Count(e => e is not null));
         var heading = _held is { } h
             ? $"{(_carry == Carry.Swap ? "Swapping" : "Moving")} {BankBoxDecor.Label(h)}"
+            : _status.Length > 0 ? _status
+            : _view is not null ? $"Group · {_view} · {BankBoxGroups.Members(_groups, _view).Count} boxes"
             : $"All boxes · {_boxes.Length} boxes · {total} Pokémon";
         PksmPaint.CenterText(canvas, heading, 16 * _density, 24 * _density, title, SKColors.White, Pksm.LogoVoid);
 
         canvas.Save();
         canvas.ClipRect(_grid);
+        using var veil = new SKPaint { Color = SKColors.Black.WithAlpha(0xA0), IsAntialias = true };
         for (var box = 0; box < _boxes.Length; box++)
         {
             if (box == _held) continue;
@@ -513,6 +684,7 @@ public sealed class BankBoxOverview : IPadPagingHandler
             var rect = CardRect(x.Value, y.Value);
             if (rect.Bottom < _grid.Top || rect.Top > _grid.Bottom) continue;
             DrawCard(canvas, rect, box, small, appear.Value);
+            if (!InView(box)) canvas.DrawRoundRect(rect, 9 * _density, 9 * _density, veil);
         }
 
         var cursor = CardRect(_cursorX.Value, _cursorY.Value);
@@ -552,7 +724,7 @@ public sealed class BankBoxOverview : IPadPagingHandler
         var hintBar = new SKRect(0, info.Height - HintHeight * _density, info.Width, info.Height);
         (string Key, string Label, PadButton Button)[] hints = _held is null
             ? [("A", "Open", PadButton.A), ("Y", "Pick up", PadButton.Y), ("X", "Box menu", PadButton.X),
-               ("+", "New box", PadButton.Start), ("R", "Page", PadButton.R), ("B", "Close", PadButton.B)]
+               ("+", "New box", PadButton.Start), ("-", "Groups", PadButton.Select), ("R", "Page", PadButton.R), ("B", "Close", PadButton.B)]
             : [("A", "Drop here", PadButton.A), ("X", _carry == Carry.Swap ? "Move instead" : "Swap instead", PadButton.X), ("B", "Cancel", PadButton.B)];
         var prompts = hints.Select(h => (h.Key, h.Label)).ToArray();
         PksmPaint.HintBar(canvas, hintBar, prompts, small);
@@ -618,7 +790,14 @@ public sealed class BankBoxOverview : IPadPagingHandler
         using (var bandPaint = new SKPaint { Color = SKColors.Black.WithAlpha(0x70) })
             canvas.DrawRect(band, bandPaint);
         var name = BankBoxDecor.Label(box);
-        PksmPaint.CenterText(canvas, Fit(name, font, rect.Width - 58 * _density), rect.Left + 8 * _density, band.MidY, font, SKColors.White, SKColors.Black);
+        var nameLeft = 8 * _density;
+        if (_locked.Contains(box))
+        {
+            var lockSize = 14 * _density;
+            BoxGridRenderer.DrawPadlock(canvas, SKRect.Create(rect.Left + 6 * _density, band.MidY - lockSize / 2, lockSize, lockSize));
+            nameLeft += lockSize;
+        }
+        PksmPaint.CenterText(canvas, Fit(name, font, rect.Width - 50 * _density - nameLeft), rect.Left + nameLeft, band.MidY, font, SKColors.White, SKColors.Black);
         var count = Occupied(box);
         PksmPaint.CenterText(canvas, count == Slots ? "FULL" : $"{count}/{Slots}", rect.Right - 8 * _density, band.MidY, font,
             count == Slots ? Pksm.ShinyGold : SKColors.White, SKColors.Black, SKTextAlign.Right);
@@ -666,6 +845,10 @@ public sealed class BankBoxOverview : IPadPagingHandler
         }
         if (LivingDexAutopilot.BankStartBox == box)
             PksmPaint.CenterText(canvas, "Living dex ▸", rect.Left + 8 * _density, rect.Bottom - 10 * _density, font, Pksm.ShinyGold, SKColors.Black);
+
+        if (GroupOf(box) is { } group)
+            PksmPaint.CenterText(canvas, Fit(group, font, rect.Width / 2), rect.Right - 8 * _density, rect.Bottom - 10 * _density, font,
+                SKColors.White, SKColors.Black, SKTextAlign.Right);
 
         return complete && BankBoxArt.IsReady(box);
     }

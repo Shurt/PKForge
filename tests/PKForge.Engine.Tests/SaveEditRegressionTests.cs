@@ -216,6 +216,47 @@ public sealed class SaveEditRegressionTests
     // ── Gen 1/2 identity ──
 
     [Fact]
+    public void Gen2PokemonOfOneTrainerHaveTheirOwnIdentity()
+    {
+        var save = BlankSaveFile.Get(GameVersion.C, "PKForge", LanguageID.English);
+        var first = (PK2)Mon(save, (ushort)Species.Pidgey, 10);
+        var second = (PK2)Mon(save, (ushort)Species.Pidgey, 10);
+        first.DV16 = 0x1234;
+        second.DV16 = 0xABCD;
+
+        Assert.NotEqual(PokemonHistoryService.Soul(first), PokemonHistoryService.Soul(second));
+    }
+
+    [Fact]
+    public void Gen2PokemonKeepsItsIdentityThroughPlayAndACopySharesIt()
+    {
+        var save = BlankSaveFile.Get(GameVersion.C, "PKForge", LanguageID.English);
+        var mon = (PK2)Mon(save, (ushort)Species.Pidgey, 10);
+        mon.DV16 = 0x1234;
+        var soul = PokemonHistoryService.Soul(mon);
+
+        var copy = (PK2)mon.Clone();
+        Assert.Equal(soul, PokemonHistoryService.Soul(copy));
+
+        copy.Species = (ushort)Species.Pidgeotto;
+        copy.CurrentLevel = 30;
+        copy.Move1 = (ushort)Move.Gust;
+        Assert.Equal(soul, PokemonHistoryService.Soul(copy));
+    }
+
+    [Fact]
+    public void Gen1PokemonOfOneTrainerHaveTheirOwnIdentity()
+    {
+        var save = BlankSaveFile.Get(GameVersion.RD, "PKForge", LanguageID.English);
+        var first = (PK1)Mon(save, (ushort)Species.Rattata, 5);
+        var second = (PK1)Mon(save, (ushort)Species.Rattata, 5);
+        first.DV16 = 0x0F0F;
+        second.DV16 = 0xF0F0;
+
+        Assert.NotEqual(PokemonHistoryService.Soul(first), PokemonHistoryService.Soul(second));
+    }
+
+    [Fact]
     public void TheCloneAuditTellsGen2PokemonApartAndStillFindsACopy()
     {
         var save = BlankSaveFile.Get(GameVersion.C, "PKForge", LanguageID.English);

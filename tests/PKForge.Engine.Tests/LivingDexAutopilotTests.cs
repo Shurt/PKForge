@@ -293,6 +293,22 @@ public sealed class LivingDexAutopilotTests : IDisposable
         Assert.Equal([Bulbasaur], BoxSpecies(dest));
     }
 
+    [Fact]
+    public async Task ALockedBankBoxStopsTheRunBeforeAnythingIsWritten()
+    {
+        var world = Build();
+        var plan = Plan(world, new LivingDexOptions(LivingDexPlanner.BankId));
+        var before = world.Bank.GetAll();
+        world.Bank.SetBoxLocked(plan.BankStartBox, true);
+
+        var result = await world.Executor.ApplyAsync(plan, world.Saves);
+
+        Assert.False(result.Committed);
+        Assert.Contains(BankBoxLocks.Refusal(plan.BankStartBox), result.Summary);
+        Assert.Empty(world.Access.Writes);
+        Assert.Equal(before, world.Bank.GetAll());
+    }
+
     private sealed class SyncProgress(Action<LivingDexProgress> report) : IProgress<LivingDexProgress>
     {
         public void Report(LivingDexProgress value) => report(value);

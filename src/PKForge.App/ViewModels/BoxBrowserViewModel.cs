@@ -511,6 +511,7 @@ public partial class BoxBrowserViewModel : ObservableObject, IBoxPager
                     changeDescription ?? outcome.Message);
             }
             written = true;
+            engineSession.CommitHistory(); // the trips happened: the save holding them is written
             if (receipt.Changed)
             {
                 _sessions.MarkWritten(session.Document.DocumentId, candidate);

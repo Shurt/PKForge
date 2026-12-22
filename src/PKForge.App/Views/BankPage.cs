@@ -396,13 +396,23 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
     }
 
 
-    private void UpdatePageLabel() => _pageLabel.Text = BankBoxDecor.Names.Get(_boxIndex) is { } name
-        ? $"{_boxIndex + 1:00} / {_bank.BoxCount:00} · {name}"
-        : $"{_boxIndex + 1:00} / {_bank.BoxCount:00}";
+    private void UpdatePageLabel()
+    {
+        var text = $"{_boxIndex + 1:00} / {_bank.BoxCount:00}";
+        if (BankBoxDecor.Names.Get(_boxIndex) is { } name) text += $" · {name}";
+        // Within a group, L/R step through its boxes: say which one.
+        if (_groupScope is not null && ScopeMembers() is { } members && members.Contains(_boxIndex)) text += $" · {_groupScope}";
+        if (IsLocked(_boxIndex)) text += " · Locked";
+        _pageLabel.Text = text;
+    }
 
     private void ChangeBox(int delta)
     {
-        _boxIndex = Math.Clamp(_boxIndex + delta, 0, _bank.BoxCount - 1);
+        // Scoped to a group, L/R and the arrows step through its boxes, wrapping.
+        if (delta != 0 && ScopeMembers() is { } members && BankBoxGroups.Step(members, _boxIndex, delta) is { } next)
+            _boxIndex = Math.Clamp(next, 0, _bank.BoxCount - 1);
+        else
+            _boxIndex = Math.Clamp(_boxIndex + delta, 0, _bank.BoxCount - 1);
         RefreshBoxEntries();
         UpdatePageLabel();
         UpdatePreview();
@@ -666,7 +676,14 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
     {
         if (_carryId is { } carrying)
         {
-            _bank.Move(carrying, _boxIndex, _selectedSlot);
+            if (RefuseLocked(_boxIndex)) return; // still in hand: drop it in an unlocked box
+            try { _bank.Move(carrying, _boxIndex, _selectedSlot); }
+            catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException)
+            {
+                // Its own box was locked meanwhile, say: the reason, and it stays in hand.
+                _boxViewModel.Status = error.Message;
+                return;
+            }
             _carryId = null;
             RefreshBoxEntries();
             UpdateStatus();
@@ -676,6 +693,7 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
         var entry = EntryAt(_selectedSlot);
         if (entry is not null)
         {
+            if (RefuseLocked(entry.Box)) return;
             _carryId = entry.Id;
             _canvas.InvalidateSurface();
             return;
@@ -703,13 +721,15 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
         }
         options.Add(new PadOption("Send to Poképark", IconPath: "park"));
         if (Allowed(SaveAction.Duplicate)) options.Add(new PadOption("Duplicate", IconPath: "copy"));
-        options.Add(new PadOption("Send to game…", IconPath: "send"));
+        var held = IsLocked(entry.Box); // a locked box keeps it: nothing that takes it out or moves it
+        if (!held) options.Add(new PadOption("Send to game…", IconPath: "send"));
         if (Allowed(SaveAction.Duplicate)) options.Add(new PadOption("Copy to game…", IconPath: "copy"));
-        options.Add(new PadOption("Move (carry)", IconPath: "move"));
+        if (!held) options.Add(new PadOption("Move (carry)", IconPath: "move"));
         options.Add(new PadOption("Export .pk file", IconPath: "export"));
-        options.Add(new PadOption("Release from bank", IconPath: "release"));
+        if (!held) options.Add(new PadOption("Release from bank", IconPath: "release"));
         var choice = await PadMenu.ShowAsync(_hostGrid, entry.Info.Nickname,
-            Note($"From {entry.Info.SourceName} · Gen {entry.Info.Generation} · deposited {entry.AddedUtc:yyyy-MM-dd}"),
+            Note($"From {entry.Info.SourceName} · Gen {entry.Info.Generation} · deposited {entry.AddedUtc:yyyy-MM-dd}"
+                + (held ? $" · box {entry.Box + 1:00} is locked" : "")),
             options.ToArray());
         switch (choice)
         {
@@ -756,6 +776,7 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
                     $"Release {entry.Info.Nickname}? Bank releases are permanent (the bank has no restore points yet).",
                     "Release");
                 if (!confirmed) return;
+                if (RefuseLocked(entry.Box)) return;
                 _bank.Remove(entry.Id);
                 RefreshBoxEntries();
                 UpdatePreview();
@@ -803,9 +824,12 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
         options.Add(new PadOption("Sort the whole bank…", IconPath: "sort"));
         if (_marked.Count > 1) options.Add(new PadOption("Sort the marked into boxes…", IconPath: "sort"));
         options.Add(new PadOption("Compact the bank (close gaps)", IconPath: "compact"));
+        var boxLocked = IsLocked(_boxIndex);
+        options.Add(new PadOption(boxLocked ? $"Unlock box {_boxIndex + 1:00}" : $"Lock box {_boxIndex + 1:00}", IconPath: "padlock",
+            Detail: "Nothing moves in or out of a locked box."));
         options.Add(new PadOption($"Rename box {_boxIndex + 1:00}…", IconPath: "rename"));
         options.Add(new PadOption($"Wallpaper for box {_boxIndex + 1:00}…", IconPath: "fashion"));
-        if (_bank.BoxCount > 1)
+        if (_bank.BoxCount > 1 && !boxLocked)
             options.Add(new PadOption($"Delete box {_boxIndex + 1:00}…", IconPath: "delete"));
 
         var choice = await PadMenu.ShowAsync(_hostGrid, $"Bank actions · {noun}",
@@ -813,6 +837,18 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
                 ? "Marks keep across box pages. Sorting rewrites the bank's own index."
                 : "Y marks slots; with nothing marked X acts on the cursor slot."),
             options.ToArray());
+        // Moves, sends and releases leave a locked box's Pokémon where they are.
+        if (choice is "Move to another box…" or "Move to a position…" or "Sort the marked into boxes…" or "Send to a game…" or "Release from bank…")
+        {
+            var (free, held) = BankBoxLocks.Split(selection, _bank.LockedBoxes);
+            if (free.Count == 0)
+            {
+                _boxViewModel.Status = BankBoxLocks.Refusal(selection[0].Box);
+                return;
+            }
+            if (held > 0) _boxViewModel.Status = $"{held} in a locked box stay where they are.";
+            selection = free;
+        }
         switch (choice)
         {
             case null:
@@ -872,6 +908,9 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
             case "Boxes…":
                 await OpenBoxOverviewAsync();
                 return;
+            case string label when label.StartsWith("Lock box ", StringComparison.Ordinal) || label.StartsWith("Unlock box ", StringComparison.Ordinal):
+                ToggleBoxLock(_boxIndex);
+                return;
             case string label when label.StartsWith("Rename box ", StringComparison.Ordinal):
                 await RenameBoxAsync(_boxIndex);
                 return;
@@ -884,6 +923,43 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
         }
     }
 
+    private bool IsLocked(int box) => _bank.LockedBoxes.Contains(box);
+
+    /// <summary>True, with the reason on the status line, when <paramref name="box"/> is locked.</summary>
+    private bool RefuseLocked(int box)
+    {
+        if (!IsLocked(box)) return false;
+        _boxViewModel.Status = BankBoxLocks.Refusal(box);
+        return true;
+    }
+
+    /// <summary>Locks or unlocks a bank box (from the bank actions and the box overview).</summary>
+    public bool ToggleBoxLock(int box)
+    {
+        var locking = !IsLocked(box);
+        if (locking && CarriedEntry() is { } carried && carried.Box == box)
+        {
+            // A lock would keep the Pokémon in hand from ever leaving its box: it is dropped first.
+            _boxViewModel.Status = $"Drop {carried.Info.Nickname} first: it is in hand from box {box + 1:00}.";
+            return false;
+        }
+        try
+        {
+            _bank.SetBoxLocked(box, locking);
+        }
+        catch (Exception error) when (error is InvalidOperationException or IOException)
+        {
+            _boxViewModel.Status = error.Message;
+            return false;
+        }
+        _boxViewModel.Status = locking
+            ? $"Box {box + 1:00} locked."
+            : $"Box {box + 1:00} unlocked.";
+        UpdatePageLabel();
+        _canvas.InvalidateSurface();
+        return true;
+    }
+
     /// <summary>Bulk move: the selection takes the target box's gaps, in order.</summary>
     private async Task MoveSelectionToBoxAsync(List<BankEntry> selection)
     {
@@ -892,6 +968,7 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
             $"{selection.Count} selected · the box's empty slots take them in order.", boxes);
         if (target is null) return;
         var box = Array.IndexOf(boxes, target);
+        if (RefuseLocked(box)) return;
         var before = _bank.GetAll();
         var placements = BankPlacement.IntoBox(selection.Select(e => e.Id).ToArray(), box, before);
         if (placements.Count == 0)
@@ -914,6 +991,7 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
         var target = await PadMenu.ShowAsync(_hostGrid, "Move to which box?", $"{selection.Count} selected.", boxes);
         if (target is null) return;
         var box = Array.IndexOf(boxes, target);
+        if (RefuseLocked(box)) return;
         var slots = Enumerable.Range(1, IBankService.SlotsPerBox).Select(n => $"Slot {n:00}").ToArray();
         var startChoice = await PadMenu.ShowAsync(_hostGrid, $"Fill forward from slot? (box {box + 1:00})",
             "The selection lands here in order; whatever is already there slides back.", slots);
@@ -959,7 +1037,8 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
             selection.Count == 1 ? "Release" : "Release all");
         if (!confirmed) return;
         var released = _bank.RemoveMany(selection.Select(e => e.Id).ToArray());
-        FinishOrganizer($"Released {released} Pokémon from the bank.");
+        FinishOrganizer($"Released {released} Pokémon from the bank."
+            + (released < selection.Count ? $" {selection.Count - released} in a locked box stayed." : ""));
     }
 
     /// <summary>
@@ -994,16 +1073,22 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
         if (!await Services.TransferPreviewPrompt.ConfirmAsync(_hostGrid, preview, subject, destination)) return;
 
         IReadOnlyList<TransferArrival> arrivals = [];
+        Action? remember = null; // Pokémon History: held until the bank has let go too
         async Task<TransferStep> Write()
         {
             if (target is null)
                 return await _boxViewModel.RunMutationStepAsync(session =>
-                    // The free slots are read from the live session here, never from an earlier picture.
-                    BankTransfers.Land(session, items, null, destination, out arrivals) is { } refusal ? new GenerationOutcome(false, refusal)
-                    : transfer.LostOnTheWay(session, session.Serialize()) is { } lost ? new GenerationOutcome(false, $"The connected game would not keep them: {lost}")
-                    : new GenerationOutcome(true, $"{subject} joined the game."),
+                    {
+                        // The free slots are read from the live session here, never from an earlier picture.
+                        if (BankTransfers.Land(session, items, null, destination, out arrivals) is { } refusal)
+                            return new GenerationOutcome(false, refusal);
+                        remember = session.HoldHistory();
+                        return transfer.LostOnTheWay(session, session.Serialize()) is { } lost
+                            ? new GenerationOutcome(false, $"The connected game would not keep them: {lost}")
+                            : new GenerationOutcome(true, $"{subject} joined the game.");
+                    },
                     Math.Max(0, _selectedSlot), refreshSlot: false, action: keepOriginal ? SaveAction.Duplicate : SaveAction.Move);
-            (var step, arrivals) = await transfer.SendAsync(items, target, $"{subject} arrived from the bank");
+            (var step, arrivals, remember) = await transfer.SendAsync(items, target, $"{subject} arrived from the bank");
             return step;
         }
         async Task<TransferStep> Undo() => target is null
@@ -1013,9 +1098,11 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
                 Math.Max(0, _selectedSlot), refreshSlot: false, action: SaveAction.Move)
             : await transfer.TakeBackAsync(target, arrivals, $"{subject} went back to the bank");
 
+        void Remember() => remember?.Invoke();
+
         var outcome = keepOriginal
-            ? await BankTransfers.MoveAsync(items.Length, destination, Write, null, Undo)
-            : await BankTransfers.WithdrawAsync(_bank, [.. selection.Select(e => e.Id)], items, destination, Write, Undo);
+            ? await BankTransfers.MoveAsync(items.Length, destination, Write, null, Undo, Remember)
+            : await BankTransfers.WithdrawAsync(_bank, [.. selection.Select(e => e.Id)], items, destination, Write, Undo, Remember);
         if (target is null) _boxViewModel.RefreshAllSlots();
         if (outcome.Success) FinishOrganizer(outcome.Message);
         else await ReportFailedTransferAsync(outcome);
@@ -1040,6 +1127,7 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
     /// </summary>
     private async Task SortAsync(int? box)
     {
+        if (box is { } only && RefuseLocked(only)) return;
         var picked = await BankSearchPage.PickSortAsync(_hostGrid,
             box is null ? "Sort the whole bank" : $"Sort box {box.Value + 1:00}",
             "A real reorder of the bank's slots - stored bytes never move.");
@@ -1047,14 +1135,17 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
         var (order, reverse, label) = picked.Value;
 
         var before = _bank.GetAll();
-        var scope = box is { } target ? before.Where(e => e.Box == target).ToList() : before.ToList();
+        // A whole-bank sort flows around locked boxes and leaves their Pokémon in place.
+        var locked = _bank.LockedBoxes;
+        var scope = box is { } target ? before.Where(e => e.Box == target).ToList()
+            : before.Where(e => !locked.Contains(e.Box)).ToList();
         if (scope.Count < 2)
         {
             _boxViewModel.Status = "Nothing to sort there yet.";
             return;
         }
         var where = box is { } sorted ? $"box {sorted + 1:00}" : "the whole bank";
-        await ApplyLayoutAsync(before, BankPlacement.Reorder(box, BankSorting.Order(scope, order, _facts, reverse)),
+        await ApplyLayoutAsync(before, BankPlacement.Reorder(box, BankSorting.Order(scope, order, _facts, reverse), box is null ? locked : new HashSet<int>()),
             label, where, scope.Count);
     }
 
@@ -1072,7 +1163,8 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
 
         var before = _bank.GetAll();
         var chosen = selection.Select(e => e.Id).ToHashSet();
-        var shelf = before.Where(e => !chosen.Contains(e.Id)).Select(e => e.Box + 1).DefaultIfEmpty(0).Max();
+        var shelf = before.Where(e => !chosen.Contains(e.Id)).Select(e => e.Box + 1)
+            .Concat(_bank.LockedBoxes.Select(b => b + 1)).DefaultIfEmpty(0).Max(); // past every locked box too
         var boxes = (selection.Count + IBankService.SlotsPerBox - 1) / IBankService.SlotsPerBox;
         await ApplyLayoutAsync(before, BankPlacement.Reorder(shelf, BankSorting.Order(selection, order, _facts, reverse)),
             label, boxes == 1 ? $"box {shelf + 1:00}" : $"boxes {shelf + 1:00}-{shelf + boxes:00}", selection.Count);
@@ -1117,6 +1209,7 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
     /// </summary>
     public async Task<bool> DeleteBoxAsync(int box)
     {
+        if (RefuseLocked(box)) return false;
         var inside = _bank.GetAll().Where(e => e.Box == box).OrderBy(e => e.Slot).ToList();
         var later = _bank.BoxCount - box - 1;
         var shift = later > 0 ? $" The {later} box{(later == 1 ? "" : "es")} after it move{(later == 1 ? "s" : "")} down one." : "";
@@ -1129,11 +1222,12 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
         if (inside.Count > 0)
         {
             var taken = _bank.GetAll().Where(e => e.Box != box).Select(e => (e.Box, e.Slot)).ToHashSet();
+            var locked = _bank.LockedBoxes;
             var placements = new List<(Guid Id, int Box, int Slot)>(inside.Count);
             var cursor = 0;
             foreach (var entry in inside)
             {
-                while (cursor / IBankService.SlotsPerBox == box || taken.Contains((cursor / IBankService.SlotsPerBox, cursor % IBankService.SlotsPerBox))) cursor++;
+                while (cursor / IBankService.SlotsPerBox == box || locked.Contains(cursor / IBankService.SlotsPerBox) || taken.Contains((cursor / IBankService.SlotsPerBox, cursor % IBankService.SlotsPerBox))) cursor++;
                 placements.Add((entry.Id, cursor / IBankService.SlotsPerBox, cursor % IBankService.SlotsPerBox));
                 cursor++;
             }
@@ -1177,22 +1271,65 @@ public sealed class BankPage : ContentPage, IPadPagingHandler
 
     private async Task OpenBoxOverviewAsync()
     {
-        var opened = await BankBoxOverview.ShowAsync(this, _hostGrid, _bank, _sprites, _boxIndex);
-        if (opened is { } box)
+        var opened = await BankBoxOverview.ShowAsync(this, _hostGrid, _bank, _sprites, _boxIndex, _groupScope);
+        if (opened is { } result)
         {
-            _boxIndex = Math.Clamp(box, 0, _bank.BoxCount - 1);
+            // Opened from one group's view: L/R and the arrows stay within that group.
+            _groupScope = result.Group;
+            _boxIndex = Math.Clamp(result.Box, 0, _bank.BoxCount - 1);
             _selectedSlot = 0;
         }
         ChangeBox(0);
+    }
+
+    // ── Box groups ─────────────────────────────────────────────────────────
+
+    /// <summary>The group L/R stay within (opened from that group's view), or null for every box.</summary>
+    private string? _groupScope;
+
+    /// <summary>The boxes L/R step through: the scoped group's, when it still has any.</summary>
+    private IReadOnlyList<int>? ScopeMembers()
+    {
+        if (_groupScope is null) return null;
+        var members = BankBoxGroups.Members(_bank.BoxGroups, _groupScope);
+        if (members.Count == 0) _groupScope = null;
+        return members.Count == 0 ? null : members;
+    }
+
+    /// <summary>What the status line says now (the overview shows a refusal there too).</summary>
+    public string StatusText => _boxViewModel.Status ?? "";
+
+    /// <summary>
+    /// The one write path for groups: <paramref name="change"/> turns the bank's groups into the
+    /// new ones, written in one index write. False (and the reason on the status line) when the
+    /// change is refused, e.g. a name already taken; nothing changed then.
+    /// </summary>
+    public bool ChangeGroups(Func<IReadOnlyList<BankBoxGroup>, IReadOnlyList<BankBoxGroup>> change, string? done)
+    {
+        // Hardcore mode allows this: groups are labels over boxes, no Pokémon is touched.
+        try
+        {
+            _bank.SetBoxGroups(change(_bank.BoxGroups));
+        }
+        catch (Exception error) when (error is InvalidOperationException or ArgumentException or IOException)
+        {
+            _boxViewModel.Status = error.Message;
+            return false;
+        }
+        if (_groupScope is not null && !BankBoxGroups.Exists(_bank.BoxGroups, _groupScope)) _groupScope = null;
+        if (done is not null) _boxViewModel.Status = done;
+        UpdatePageLabel();
+        return true;
     }
 
     /// <summary>Closes every gap in the vault while keeping the current order: packed box by
     /// box, slot by slot, from box 1 slot 1.</summary>
     private async Task CompactAsync()
     {
+        var locked = _bank.LockedBoxes;
         var before = _bank.GetAll();
-        var ordered = before.OrderBy(e => e.Box).ThenBy(e => e.Slot).ToList();
-        await ApplyLayoutAsync(before, BankPlacement.Reorder(null, ordered), "Compact", "the whole bank", ordered.Count);
+        var ordered = before.Where(e => !locked.Contains(e.Box)).OrderBy(e => e.Box).ThenBy(e => e.Slot).ToList();
+        await ApplyLayoutAsync(before, BankPlacement.Reorder(null, ordered, locked), "Compact", "the whole bank", ordered.Count);
     }
 
     /// <summary>

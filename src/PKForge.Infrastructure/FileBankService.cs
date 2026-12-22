@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using PKForge.Domain;
 
 namespace PKForge.Infrastructure;
@@ -18,6 +19,10 @@ public sealed class FileBankService : IBankService
     private Dictionary<Guid, string> _dataFiles;
     private int _boxCount;
     private int _migrationVersion;
+    // Locked boxes (BankBoxLocks): stored in the index itself so they travel with the bank.
+    private HashSet<int> _locked;
+    // Box groups (BankBoxGroups): in the index too, for the same reason.
+    private IReadOnlyList<BankBoxGroup> _groups;
     private string? _lastGoodIndexJson;
     // Set when an index exists on disk but neither it nor its backup could be read: the bank
     // then stays read-only rather than overwrite the real index with an empty fallback.
@@ -27,7 +32,7 @@ public sealed class FileBankService : IBankService
     {
         _root = rootDirectory;
         Directory.CreateDirectory(_root);
-        (_entries, _dataFiles, _boxCount, _migrationVersion, _lastGoodIndexJson, _indexUnreadable) = LoadIndex();
+        (_entries, _dataFiles, _boxCount, _migrationVersion, _locked, _groups, _lastGoodIndexJson, _indexUnreadable) = LoadIndex();
     }
 
     public IReadOnlyList<BankEntry> GetAll()
@@ -81,6 +86,8 @@ public sealed class FileBankService : IBankService
             {
                 if (deposit.Box < 0 || deposit.Slot is < 0 or >= SlotsPerBox)
                     throw new ArgumentOutOfRangeException(nameof(deposits), "Box or slot out of range.");
+                if (_locked.Contains(deposit.Box))
+                    throw new InvalidOperationException(BankBoxLocks.Refusal(deposit.Box));
                 if (!occupied.Add((deposit.Box, deposit.Slot)))
                     throw new InvalidOperationException("A deposit's slot is already taken.");
             }
@@ -97,8 +104,9 @@ public sealed class FileBankService : IBankService
                         var at = (deposit.Box, deposit.Slot);
                         if (deposit.Box < 0)
                         {
-                            // The scan resumes where the previous deposit landed.
-                            while (occupied.Contains((box, slot)))
+                            // The scan resumes where the previous deposit landed, and
+                            // steps over locked boxes, which never fill up behind the user's back.
+                            while (occupied.Contains((box, slot)) || _locked.Contains(box))
                                 (box, slot) = slot + 1 == SlotsPerBox ? (box + 1, 0) : (box, slot + 1);
                             occupied.Add((box, slot));
                             at = (box, slot);
@@ -147,6 +155,9 @@ public sealed class FileBankService : IBankService
             EnsureWritable();
             var occupant = _entries.FindIndex(e => e.Box == box && e.Slot == slot);
             var moving = _entries[index];
+            if (moving.Box == box && moving.Slot == slot) return;
+            if (_locked.Contains(moving.Box)) throw new InvalidOperationException(BankBoxLocks.Refusal(moving.Box));
+            if (_locked.Contains(box)) throw new InvalidOperationException(BankBoxLocks.Refusal(box));
             Commit(() =>
             {
                 if (occupant >= 0 && occupant != index)
@@ -199,6 +210,8 @@ public sealed class FileBankService : IBankService
         {
             var index = _entries.FindIndex(e => e.Id == id);
             if (index < 0) return;
+            if (_locked.Contains(_entries[index].Box))
+                throw new InvalidOperationException(BankBoxLocks.Refusal(_entries[index].Box));
             EnsureWritable();
             Commit(() =>
             {
@@ -216,6 +229,8 @@ public sealed class FileBankService : IBankService
         {
             if (ids.Count == 0) return 0;
             var wanted = ids.ToHashSet();
+            // Entries in a locked box stay: the count returned tells the caller who left.
+            wanted.ExceptWith(_entries.Where(e => _locked.Contains(e.Box)).Select(e => e.Id));
             var releasing = _entries.Where(e => wanted.Contains(e.Id)).Select(e => e.Id).ToList();
             if (releasing.Count == 0) return 0;
             EnsureWritable();
@@ -256,6 +271,8 @@ public sealed class FileBankService : IBankService
                 if (occupant is not null && !rows.ContainsKey(occupant.Id))
                     throw new InvalidOperationException("Target slot is held by an entry that is not moving.");
             }
+            if (BankBoxLocks.FirstTouched(placements, _entries, _locked) is { } locked)
+                throw new InvalidOperationException(BankBoxLocks.Refusal(locked));
 
             EnsureWritable();
             return Commit(() =>
@@ -359,12 +376,60 @@ public sealed class FileBankService : IBankService
             remap.Validate(_boxCount);
             if (_entries.FirstOrDefault(e => remap.Map(e.Box) is null) is { } stranded)
                 throw new InvalidOperationException($"Box {stranded.Box + 1} is not empty.");
+            // A locked box can change position (it moves whole) but cannot be deleted.
+            if (_locked.FirstOrDefault(box => remap.Map(box) is null, -1) is var gone and >= 0)
+                throw new InvalidOperationException(BankBoxLocks.Refusal(gone));
             if (remap.IsIdentity) return;
             Commit(() =>
             {
                 for (var i = 0; i < _entries.Count; i++)
                     _entries[i] = _entries[i] with { Box = remap.Map(_entries[i].Box)!.Value };
                 _boxCount = remap.NewCount;
+                _locked = BankBoxLocks.Remap(_locked, remap);
+                _groups = BankBoxGroups.Remap(_groups, remap);
+                SaveIndex();
+                return 0;
+            });
+        }
+    }
+
+    public IReadOnlySet<int> LockedBoxes
+    {
+        get { lock (_gate) return _locked.ToHashSet(); }
+    }
+
+    public void SetBoxLocked(int box, bool locked)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(box);
+        lock (_gate)
+        {
+            if (_locked.Contains(box) == locked) return;
+            EnsureWritable();
+            Commit(() =>
+            {
+                if (locked) _locked.Add(box);
+                else _locked.Remove(box);
+                SaveIndex();
+                return 0;
+            });
+        }
+    }
+
+    public IReadOnlyList<BankBoxGroup> BoxGroups
+    {
+        get { lock (_gate) return _groups; }
+    }
+
+    public void SetBoxGroups(IReadOnlyList<BankBoxGroup> groups)
+    {
+        ArgumentNullException.ThrowIfNull(groups);
+        lock (_gate)
+        {
+            var tidy = BankBoxGroups.Normalize(groups);
+            EnsureWritable();
+            Commit(() =>
+            {
+                _groups = tidy;
                 SaveIndex();
                 return 0;
             });
@@ -376,6 +441,7 @@ public sealed class FileBankService : IBankService
         var occupied = _entries.Select(e => (e.Box, e.Slot)).ToHashSet();
         for (var box = 0; box < _boxCount; box++)
         {
+            if (_locked.Contains(box)) continue; // a locked box never takes an unplaced deposit
             for (var slot = 0; slot < SlotsPerBox; slot++)
             {
                 if (!occupied.Contains((box, slot)))
@@ -383,6 +449,7 @@ public sealed class FileBankService : IBankService
             }
         }
         _boxCount++;
+        while (_locked.Contains(_boxCount - 1)) _boxCount++; // a stale lock past the end
         return (_boxCount - 1, 0);
     }
 
@@ -402,13 +469,18 @@ public sealed class FileBankService : IBankService
         stream.Flush(flushToDisk: true);
     }
 
-    // MigrationVersion and DataFiles are absent from older indexes. Missing data-file mappings
-    // keep using the original <entry-id>.bin layout.
+    // MigrationVersion, DataFiles, LockedBoxes and BoxGroups are absent from older indexes. Missing
+    // data-file mappings keep using the original <entry-id>.bin layout; no locks or groups means none.
     private sealed record IndexFile(
         int BoxCount,
         List<BankEntry> Entries,
         int MigrationVersion = 0,
-        Dictionary<Guid, string>? DataFiles = null);
+        Dictionary<Guid, string>? DataFiles = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] List<int>? LockedBoxes = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] List<IndexGroup>? BoxGroups = null);
+
+    /// <summary>A group as the index stores it: its name and its boxes (0-based, like entries).</summary>
+    private sealed record IndexGroup(string Name, List<int> Boxes);
 
     /// <summary>Runs one mutation of the in-memory index (the caller holds the gate); if it throws,
     /// typically because the index write failed, memory is put back to match the disk.</summary>
@@ -417,12 +489,16 @@ public sealed class FileBankService : IBankService
         var entries = _entries.ToList();
         var dataFiles = new Dictionary<Guid, string>(_dataFiles);
         var boxCount = _boxCount;
+        var locked = _locked.ToHashSet();
+        var groups = _groups;
         try { return mutate(); }
         catch
         {
             _entries = entries;
             _dataFiles = dataFiles;
             _boxCount = boxCount;
+            _locked = locked;
+            _groups = groups;
             throw;
         }
     }
@@ -436,7 +512,9 @@ public sealed class FileBankService : IBankService
     private void SaveIndex()
     {
         EnsureWritable();
-        var json = JsonSerializer.Serialize(new IndexFile(_boxCount, _entries, _migrationVersion, _dataFiles));
+        var json = JsonSerializer.Serialize(new IndexFile(_boxCount, _entries, _migrationVersion, _dataFiles,
+            _locked.Count == 0 ? null : [.. _locked.Order()],
+            _groups.Count == 0 ? null : [.. _groups.Select(g => new IndexGroup(g.Name, [.. g.Boxes]))]));
         var tmp = IndexPath + ".tmp";
         WriteDurableText(tmp, json);
 
@@ -463,7 +541,7 @@ public sealed class FileBankService : IBankService
         stream.Flush(flushToDisk: true);
     }
 
-    private (List<BankEntry>, Dictionary<Guid, string>, int, int, string? LastGoodJson, bool Unreadable) LoadIndex()
+    private (List<BankEntry>, Dictionary<Guid, string>, int, int, HashSet<int>, IReadOnlyList<BankBoxGroup>, string? LastGoodJson, bool Unreadable) LoadIndex()
     {
         var anyIndex = false;
         foreach (var candidate in new[] { IndexPath, IndexPath + ".bak" })
@@ -478,7 +556,11 @@ public sealed class FileBankService : IBankService
                 {
                     var entries = loaded.Entries ?? [];
                     var dataFiles = ValidateDataFiles(loaded, entries);
-                    return (entries, dataFiles, Math.Max(1, loaded.BoxCount), loaded.MigrationVersion, json, false);
+                    return (entries, dataFiles, Math.Max(1, loaded.BoxCount), loaded.MigrationVersion,
+                        [.. (loaded.LockedBoxes ?? []).Where(box => box >= 0)],
+                        BankBoxGroups.Normalize((loaded.BoxGroups ?? []).Where(g => g is not null)
+                            .Select(g => new BankBoxGroup(g.Name ?? "", g.Boxes ?? []))),
+                        json, false);
                 }
             }
             catch
@@ -488,7 +570,7 @@ public sealed class FileBankService : IBankService
         }
         // A fresh bank opens with three inviting boxes; an index that exists but cannot be
         // read is never replaced by that empty fallback.
-        return ([], [], 3, 0, null, anyIndex);
+        return ([], [], 3, 0, [], [], null, anyIndex);
     }
 
     private Dictionary<Guid, string> ValidateDataFiles(IndexFile index, IReadOnlyList<BankEntry> entries)

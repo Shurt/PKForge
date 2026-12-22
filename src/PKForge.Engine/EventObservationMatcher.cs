@@ -100,5 +100,5 @@ public sealed class EventObservationMatcher
         }
     }
 
-    private static string PayloadKey(string key) => key[..key.IndexOf(':')] + key[key.LastIndexOf(':')..];
+    private static string PayloadKey(string key) => EventDatabaseService.PayloadKey(key);
 }

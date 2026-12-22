@@ -264,6 +264,17 @@ public interface IBankService
     /// stored bytes never move. Returns how many entries actually changed slot.
     /// </summary>
     int Place(IReadOnlyList<(Guid Id, int Box, int Slot)> placements);
+    /// <summary>The boxes the user locked (see <see cref="BankBoxLocks"/>). Every write above
+    /// refuses to put an entry into, or take one out of, a locked box, and deposits without a
+    /// slot step over them; <see cref="Replace"/> (edit, evolve) still works in place.</summary>
+    IReadOnlySet<int> LockedBoxes { get; }
+    /// <summary>Locks or unlocks one box, persisted with the index.</summary>
+    void SetBoxLocked(int box, bool locked);
+    /// <summary>The box groups (see <see cref="BankBoxGroups"/>), stored in the index beside the
+    /// locks so they travel with the bank. They follow their boxes through <see cref="RemapBoxes"/>.</summary>
+    IReadOnlyList<BankBoxGroup> BoxGroups { get; }
+    /// <summary>Replaces every group in one index write; the list is normalized first.</summary>
+    void SetBoxGroups(IReadOnlyList<BankBoxGroup> groups);
 }
 
 /// <summary>One Pokémon for <see cref="IBankService.AddMany"/>; <paramref name="Box"/> and

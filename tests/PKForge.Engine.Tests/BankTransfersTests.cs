@@ -233,6 +233,24 @@ public sealed class BankTransfersTests : IDisposable
     }
 
     [Fact]
+    public async Task ALockedBankBoxStopsAWithdrawalBeforeAnythingIsWritten()
+    {
+        using var source = SaveWith(25, 133);
+        var bank = new FileBankService(_root);
+        var entries = bank.AddMany(Deposits(source, 2));
+        var items = entries.Select(e => new TransferItem(bank.GetData(e.Id), e.Info.Format, e.Info.Nickname)).ToArray();
+        bank.SetBoxLocked(entries[0].Box, true);
+
+        var outcome = await BankTransfers.WithdrawAsync(bank, [.. entries.Select(e => e.Id)], items, "Sword",
+            () => throw new InvalidOperationException("the save must not be written"),
+            () => throw new InvalidOperationException("nothing to undo"));
+
+        Assert.False(outcome.Success);
+        Assert.Contains("locked", outcome.Message);
+        Assert.Equal(entries, bank.GetAll());
+    }
+
+    [Fact]
     public async Task AnUnverifiedArrivalNeverReleasesTheOriginals()
     {
         using var source = SaveWith(25, 133);

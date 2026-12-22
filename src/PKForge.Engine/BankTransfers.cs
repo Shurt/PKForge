@@ -198,9 +198,11 @@ public static class BankTransfers
     /// a single durable write or none. Only when that is <see cref="TransferStepResult.Done"/> does
     /// <paramref name="releaseSource"/> let them go, and only when the source provably kept them
     /// does <paramref name="undoDestination"/> take the destination's copies back.
+    /// <paramref name="remember"/> (Pokémon History) runs once the destination's verified write stands.
     /// </summary>
     public static async Task<BatchTransferOutcome> MoveAsync(int count, string destination,
-        Func<Task<TransferStep>> writeDestination, Func<Task<TransferStep>>? releaseSource, Func<Task<TransferStep>> undoDestination)
+        Func<Task<TransferStep>> writeDestination, Func<Task<TransferStep>>? releaseSource, Func<Task<TransferStep>> undoDestination,
+        Action? remember = null)
     {
         ArgumentNullException.ThrowIfNull(writeDestination);
         ArgumentNullException.ThrowIfNull(undoDestination);
@@ -214,9 +216,13 @@ public static class BankTransfers
                 $"{Count(count)} may have reached {destination}, but that could not be confirmed. " +
                 $"The original{(count == 1 ? " is" : "s are")} kept. {write.Reason}", Duplicated: true, Uncertain: true);
         if (releaseSource is null)
+        {
+            remember?.Invoke();
             return new BatchTransferOutcome(true, $"Copied {Count(count)} to {destination}.");
+        }
 
         var release = await Run(releaseSource);
+        if (release.Result != TransferStepResult.Refused) remember?.Invoke(); // the destination keeps them
         if (release.IsDone)
             return new BatchTransferOutcome(true, $"Moved {Count(count)} to {destination}.");
         if (release.Result == TransferStepResult.Uncertain)
@@ -226,6 +232,7 @@ public static class BankTransfers
                 $"{destination} keeps them; the originals may still be there too. {release.Reason}", Duplicated: true, Uncertain: true);
 
         var undo = await Run(undoDestination);
+        if (undo.Result == TransferStepResult.Refused) remember?.Invoke();
         return undo.Result switch
         {
             TransferStepResult.Done => new BatchTransferOutcome(false,
@@ -270,7 +277,7 @@ public static class BankTransfers
     /// <param name="items">What was sent, entry by entry: an entry edited since then stays in the Bank.</param>
     public static Task<BatchTransferOutcome> WithdrawAsync(
         IBankService bank, IReadOnlyList<Guid> ids, IReadOnlyList<TransferItem> items, string destination,
-        Func<Task<TransferStep>> writeSave, Func<Task<TransferStep>> undoSave)
+        Func<Task<TransferStep>> writeSave, Func<Task<TransferStep>> undoSave, Action? remember = null)
     {
         ArgumentNullException.ThrowIfNull(bank);
         ArgumentNullException.ThrowIfNull(ids);
@@ -280,16 +287,18 @@ public static class BankTransfers
             return Task.FromResult(new BatchTransferOutcome(false, $"Nothing was sent. {stuck}"));
         return MoveAsync(ids.Count, destination, writeSave,
             () => Step(WhyTheyCannotLeave(bank, ids, items) is { } reason ? TransferStep.Refused(reason) : RemoveAll(bank, ids)),
-            undoSave);
+            undoSave, remember);
     }
 
     /// <summary>Why a batch cannot leave the Bank as it was read, or null when it can.</summary>
     private static string? WhyTheyCannotLeave(IBankService bank, IReadOnlyList<Guid> ids, IReadOnlyList<TransferItem> items)
     {
         var entries = bank.GetAll().ToDictionary(e => e.Id);
+        var locked = bank.LockedBoxes;
         for (var i = 0; i < ids.Count; i++)
         {
-            if (!entries.ContainsKey(ids[i])) return $"{items[i].Nickname} is no longer in the Bank";
+            if (!entries.TryGetValue(ids[i], out var entry)) return $"{items[i].Nickname} is no longer in the Bank";
+            if (locked.Contains(entry.Box)) return $"{items[i].Nickname} is in a locked box. {BankBoxLocks.Refusal(entry.Box)}";
             if (!bank.GetData(ids[i]).AsSpan().SequenceEqual(items[i].Data)) return $"{items[i].Nickname} changed in the Bank";
         }
         return null;

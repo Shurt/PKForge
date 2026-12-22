@@ -56,7 +56,7 @@ public sealed class TransferServiceTests
     [Fact]
     public async Task ABatchLandsInOneWriteAndCanBeTakenBack()
     {
-        var (step, arrivals) = await _transfer.SendAsync([Item(25), Item(133)], Target(), "arrived");
+        var (step, arrivals, _) = await _transfer.SendAsync([Item(25), Item(133)], Target(), "arrived");
 
         Assert.True(step.IsDone, step.Reason);
         Assert.Equal(1, _access.Writes);
@@ -78,7 +78,7 @@ public sealed class TransferServiceTests
     public async Task AMonThatCannotEnterRefusesTheWholeBatchByName()
     {
         var before = _access.Files[Doc].ToArray();
-        var (step, _) = await _transfer.SendAsync([Item(25), new TransferItem(new byte[7], null, "Broken")], Target(), "arrived");
+        var (step, _, _) = await _transfer.SendAsync([Item(25), new TransferItem(new byte[7], null, "Broken")], Target(), "arrived");
 
         Assert.Equal(TransferStepResult.Refused, step.Result);
         Assert.Contains("Broken", step.Reason);
@@ -94,7 +94,7 @@ public sealed class TransferServiceTests
     public async Task AWriteThatBreaksOffIsUncertainNotRefused()
     {
         _access.BreakNextWrite = true;
-        var (step, _) = await _transfer.SendAsync([Item(25)], Target(), "arrived");
+        var (step, _, _) = await _transfer.SendAsync([Item(25)], Target(), "arrived");
         Assert.Equal(TransferStepResult.Uncertain, step.Result);
     }
 
@@ -102,7 +102,7 @@ public sealed class TransferServiceTests
     public async Task ASaveThatChangedMeanwhileIsRefused()
     {
         _access.ChangeAfterFirstRead = Black2(4);
-        var (step, _) = await _transfer.SendAsync([Item(25)], Target(), "arrived");
+        var (step, _, _) = await _transfer.SendAsync([Item(25)], Target(), "arrived");
         Assert.Equal(TransferStepResult.Refused, step.Result);
         Assert.Equal([4], Stored());
     }
@@ -111,7 +111,7 @@ public sealed class TransferServiceTests
     public async Task TheOpenSaveIsNeverWrittenBehindItsOwnSession()
     {
         await _sessions.OpenAsync(new PickedDocument(Doc, "black2.sav"));
-        var (step, _) = await _transfer.SendAsync([Item(25)], Target(), "arrived");
+        var (step, _, _) = await _transfer.SendAsync([Item(25)], Target(), "arrived");
         Assert.Equal(TransferStepResult.Refused, step.Result);
         Assert.Contains("is open", step.Reason);
         Assert.Equal(0, _access.Writes);
