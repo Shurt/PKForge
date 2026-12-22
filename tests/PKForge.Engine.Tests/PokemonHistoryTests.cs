@@ -82,6 +82,31 @@ public sealed class PokemonHistoryTests
     }
 
     [Fact]
+    public void HistoryCannotBringAnUnsupportedFormBackIntoSword()
+    {
+        var target = new SAV8SWSH();
+        var incoming = new PA8 { Species = (ushort)Species.Zoroark, Form = 1, CurrentLevel = 50, Version = GameVersion.PLA,
+            Language = 2, OriginalTrainerName = "Sof", Move1 = (ushort)Move.ShadowBall };
+        incoming.RefreshChecksum();
+        var plain = CrossFormatConverter.Convert(incoming, target, out _);
+        Assert.NotNull(plain);
+        var saved = plain.Entity.Clone();
+        saved.Form = 1; // A copy recorded before unsupported forms were corrected.
+        saved.RefreshChecksum();
+        IPokemonHistoryStore store = new InMemoryPokemonHistoryStore();
+        var soul = PokemonHistoryService.Soul(incoming);
+        var departure = HistoryCopy.Of("PK8", "Sword", default, Bytes(saved));
+        var arrival = HistoryCopy.Of("PA8", "Legends", default, Bytes(incoming));
+        store.Update([soul], _ => PokemonHistoryRecord.Start([soul], incoming.Species)
+            .WithTrip([soul], incoming.Species, departure, arrival, false));
+
+        var (conversion, trip) = PokemonHistoryService.Apply(store, incoming, plain, target);
+        Assert.Equal(0, conversion.Entity.Form);
+        Assert.False(trip!.Restored);
+        Assert.Contains(conversion.Warnings, line => line.Contains("base form"));
+    }
+
+    [Fact]
     public void BreloomComesBackToWhiteWithItsHiddenAbilityAndKeepsWhatItDidInEmerald()
     {
         var store = new InMemoryPokemonHistoryStore();

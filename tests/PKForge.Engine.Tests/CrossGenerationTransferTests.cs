@@ -12,6 +12,18 @@ namespace PKForge.Engine.Tests;
 /// </summary>
 public sealed class CrossGenerationTransferTests
 {
+    [Fact]
+    public void CrystalOnixTakesItsRetailFormWithAWarning()
+    {
+        var onix = new PB8LUMI { Species = (ushort)Species.Onix, Form = 1, CurrentLevel = 30 };
+        onix.RefreshChecksum();
+        var result = CrossFormatConverter.Convert(onix, new SAV8BS(), out _);
+        Assert.NotNull(result);
+        Assert.Equal(0, result.Entity.Form);
+        Assert.Contains(result.Warnings, line => line.Contains("base form"));
+        Assert.Equal(1, onix.Form);
+    }
+
     private static string Corpus(string relative)
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);

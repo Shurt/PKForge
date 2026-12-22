@@ -49,8 +49,8 @@ public sealed record DataImportResult(
 /// taken: the Pokédex connection with its sync token stays on the device, the console's address is
 /// left out of the preferences, and caches that download again and logs stay out too.
 /// <para>
-/// Import never overwrites what is already here: the Bank merges (byte-identical Pokémon are
-/// skipped), restore points, presets, save names and gift markers are added where missing, event
+/// Import never overwrites what is already here: the Bank merges (each local copy matches one
+/// archived copy), restore points, presets, save names and gift markers are added where missing, event
 /// receipts and histories merge record by record, and the Item Bank merges item by item, keeping the
 /// larger count of each origin. Only preferences are replaced, and the caller keeps a safety archive first.
 /// </para>
@@ -89,11 +89,13 @@ public static class DataArchive
     public static DataArchiveManifest Export(Stream output, string appDataRoot, IReadOnlyList<PreferenceValue> preferences,
         string appVersion, DateTimeOffset now)
     {
+        var bank = new FileBankService(Path.Combine(appDataRoot, BankFolder));
+        var index = bank.IndexForArchive();
         var files = KeptFiles(appDataRoot).ToArray();
         preferences = [.. preferences.Where(p => !DataTransfer.IsPrivate(p.Key))];
         var manifest = new DataArchiveManifest(FormatName, CurrentFormatVersion, appVersion, now,
         [
-            new(DataTransfer.BankSection, CountBank(Path.Combine(appDataRoot, BankFolder))),
+            new(DataTransfer.BankSection, bank.GetAll().Count),
             new(DataTransfer.RestorePointsSection, files.Count(f => f.Entry.StartsWith($"{DataPrefix}{BackupsFolder}/", StringComparison.Ordinal) && f.Entry.EndsWith(".json", StringComparison.Ordinal))),
             new(DataTransfer.ItemPresetsSection, CountJsonArray(Path.Combine(appDataRoot, ItemPresetsFile))),
             new(DataTransfer.ItemBankSection, CountItemBank(appDataRoot)),
@@ -107,6 +109,11 @@ public static class DataArchive
         using var zip = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true);
         WriteJson(zip, ManifestEntry, manifest);
         WriteJson(zip, PreferencesEntry, preferences);
+        if (index is not null)
+        {
+            using var writer = new StreamWriter(zip.CreateEntry("data/bank/index.json").Open());
+            writer.Write(index);
+        }
         foreach (var (path, entry) in files)
             zip.CreateEntryFromFile(path, entry, CompressionLevel.Optimal);
         return manifest;
@@ -123,18 +130,16 @@ public static class DataArchive
         {
             var directory = Path.Combine(root, folder);
             if (!Directory.Exists(directory)) continue;
-            // Half-written temporaries and the bank's previous index are not data.
+            // The Bank's validated index is written separately, including after recovery.
             foreach (var path in Directory.EnumerateFiles(directory).Order(StringComparer.Ordinal))
             {
                 var name = Path.GetFileName(path);
+                if (folder == BankFolder && name == "index.json") continue;
                 if (name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".bak", StringComparison.OrdinalIgnoreCase)) continue;
                 yield return (path, $"{DataPrefix}{folder}/{name}");
             }
         }
     }
-
-    private static int CountBank(string directory) =>
-        File.Exists(Path.Combine(directory, "index.json")) ? new FileBankService(directory).GetAll().Count : 0;
 
     private static int CountReceipts(string path)
     {
@@ -167,10 +172,12 @@ public static class DataArchive
         try
         {
             reader.ReadEverything();
+            ValidateRestorePoints(reader);
             using var staged = StageBank(reader);
             var live = new FileBankService(Path.Combine(appDataRoot, BankFolder));
             var entries = staged.Bank.GetAll();
-            if (entries.Count == expected.ItemsIn(DataTransfer.BankSection)
+            if (entries.Count == expected.ItemsIn(DataTransfer.BankSection) && entries.Count == live.GetAll().Count
+                && staged.Bank.IndexForArchive() == live.IndexForArchive()
                 && entries.All(e => live.GetData(e.Id).AsSpan().SequenceEqual(staged.Bank.GetData(e.Id)))) return;
         }
         catch (Exception error) when (error is InvalidDataException or InvalidOperationException or IOException)
@@ -262,7 +269,7 @@ public static class DataArchive
         IReadOnlyList<WatchedRoot> waitingToRelink)
     {
         using var staged = StageBank(archive);
-        var (fresh, duplicates) = SplitBank(staged.Bank, bank);
+        var plan = PlanBankImport(staged.Bank, bank);
         var identities = ArchivedIdentities(archive);
         var local = LocalIdentityIds(appDataRoot);
         var presets = ArchivedPresets(archive);
@@ -271,14 +278,14 @@ public static class DataArchive
         var localGifts = new HashSet<string>((ReadJson<string[]>(Path.Combine(appDataRoot, GiftsFile)) ?? []).Where(key => key is not null), StringComparer.Ordinal);
         return new DataImportPreview(
             archive.Manifest,
-            fresh.Count,
-            duplicates,
-            bank.GetAll().Count == 0,
-            MissingFiles(archive, appDataRoot, BackupsFolder).Count(e => e.Name.EndsWith(".json", StringComparison.Ordinal)),
+            plan.Deposits.Length,
+            plan.Duplicates,
+            plan.KeepLayout,
+            NewRestorePoints(archive, appDataRoot).Count,
             presets.Count(p => localPresets.All(l => l.Id != p.Id)),
             identities.Count(i => !local.Contains(i.DocumentId)),
             gifts.Count(g => !localGifts.Contains(g)),
-            DataTransfer.ToApply(archive.Preferences, bank.GetAll().Count == 0).Count,
+            DataTransfer.ToApply(archive.Preferences, plan.KeepLayout).Count,
             DataTransfer.ToRelink(waitingToRelink, archive.Preferences))
         {
             ItemBankNew = ItemBankRaised(appDataRoot, archive),
@@ -298,6 +305,7 @@ public static class DataArchive
     {
         // Everything that can refuse is asked before anything is written: the archive's own files, this
         // device's receipt ledger, then the Bank (a read-only one), which is also the first to be filled.
+        var points = NewRestorePoints(archive, appDataRoot);
         var archivedReceipts = ArchivedReceipts(archive);
         var receiptStore = eventReceipts ?? new JsonEventReceiptStore(Path.Combine(appDataRoot, EventReceiptsFile));
         if (archivedReceipts.Count > 0 && !receiptStore.IsAvailable)
@@ -311,17 +319,11 @@ public static class DataArchive
         bool keptLayout;
         using (var staged = StageBank(archive))
         {
-            var wasEmpty = keptLayout = bank.GetAll().Count == 0;
-            // Locks set on an empty Bank would refuse the archive's own boxes: they are the archive's to say.
-            if (wasEmpty) foreach (var box in bank.LockedBoxes) bank.SetBoxLocked(box, false);
-            var (fresh, skipped) = SplitBank(staged.Bank, bank);
-            duplicates = skipped;
-            // An empty Bank takes the archive's boxes as they were: same slots, names and wallpapers.
-            var deposits = fresh.Select(e => wasEmpty
-                ? new BankDeposit(staged.Bank.GetData(e.Id), e.Info, e.Box, e.Slot)
-                : new BankDeposit(staged.Bank.GetData(e.Id), e.Info)).ToArray();
-            imported = bank.AddMany(deposits).Count;
-            if (wasEmpty)
+            var plan = PlanBankImport(staged.Bank, bank);
+            keptLayout = plan.KeepLayout;
+            duplicates = plan.Duplicates;
+            imported = bank.AddMany(plan.Deposits).Count;
+            if (keptLayout)
             {
                 while (bank.BoxCount < staged.Bank.BoxCount) bank.AddBox();
                 var archivedNames = new BankBoxNames(staged.Directory);
@@ -336,9 +338,12 @@ public static class DataArchive
         }
 
         // Restore points: sidecar last, as FileBackupService writes them, so a half copy is ignored.
-        var points = MissingFiles(archive, appDataRoot, BackupsFolder).ToArray();
-        foreach (var entry in points.Where(e => !e.Name.EndsWith(".json", StringComparison.Ordinal)).Concat(points.Where(e => e.Name.EndsWith(".json", StringComparison.Ordinal))))
-            Extract(entry, appDataRoot, BackupsFolder);
+        foreach (var (bytes, sidecar) in points)
+        {
+            if (!File.Exists(Path.Combine(appDataRoot, BackupsFolder, bytes.Name)))
+                Extract(bytes, appDataRoot, BackupsFolder);
+            Extract(sidecar, appDataRoot, BackupsFolder);
+        }
         var presets = new ItemPresetStore(Path.Combine(appDataRoot, ItemPresetsFile)).Merge(archivedPresets);
         var items = (itemBank ?? new ItemBankStore(Path.Combine(appDataRoot, ItemBankFolder))).Merge(archivedItems);
         // Pokémon History merges record by record: a Pokémon known on both sides keeps every copy and trip.
@@ -363,7 +368,7 @@ public static class DataArchive
         }
 
         return new DataImportResult(imported, duplicates,
-            points.Count(e => e.Name.EndsWith(".json", StringComparison.Ordinal)),
+            points.Count,
             presets, names, markers, items, history, receipts, keptLayout);
     }
 
@@ -377,6 +382,7 @@ public static class DataArchive
                 Extract(entry, directory, null);
             var bank = new FileBankService(directory);
             // A Bank that cannot be read whole must not pass for an empty one.
+            _ = bank.IndexForArchive();
             if (bank.GetAll().Count != archive.Manifest.ItemsIn(DataTransfer.BankSection))
                 throw new DataArchiveException("The archive's Bank is damaged: it does not hold the Pokémon its manifest lists.");
             return new StagedBank(directory, bank);
@@ -388,23 +394,75 @@ public static class DataArchive
         }
     }
 
-    private static (List<BankEntry> Fresh, int Duplicates) SplitBank(FileBankService source, IBankService bank)
+    private static (BankDeposit[] Deposits, int Duplicates, bool KeepLayout) PlanBankImport(FileBankService source, IBankService bank)
     {
-        var known = new HashSet<string>(StringComparer.Ordinal);
+        var known = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var entry in bank.GetAll())
-            known.Add(Sha256(bank.GetData(entry.Id)));
-        var fresh = new List<BankEntry>();
+        {
+            var hash = Sha256(bank.GetData(entry.Id));
+            known[hash] = known.GetValueOrDefault(hash) + 1;
+        }
+        // Local groups and locks are meaningful even when all of their slots are empty.
+        var keepLayout = known.Count == 0 && bank.LockedBoxes.Count == 0 && bank.BoxGroups.Count == 0;
+        var fresh = new List<BankDeposit>();
         var duplicates = 0;
         foreach (var entry in source.GetAll().OrderBy(e => e.Box).ThenBy(e => e.Slot))
         {
-            if (known.Add(Sha256(source.GetData(entry.Id)))) fresh.Add(entry);
-            else duplicates++;
+            var data = source.GetData(entry.Id);
+            var hash = Sha256(data);
+            if (known.GetValueOrDefault(hash) == 0)
+                fresh.Add(keepLayout ? new BankDeposit(data, entry.Info, entry.Box, entry.Slot) : new BankDeposit(data, entry.Info));
+            else
+            {
+                known[hash]--;
+                duplicates++;
+            }
         }
-        return (fresh, duplicates);
+        return ([.. fresh], duplicates, keepLayout);
     }
 
-    private static IEnumerable<ZipArchiveEntry> MissingFiles(DataArchiveReader archive, string root, string folder) =>
-        archive.EntriesIn(folder).Where(e => !File.Exists(Path.Combine(root, folder, e.Name)));
+    private sealed record RestorePoint(ZipArchiveEntry Bytes, ZipArchiveEntry Sidecar);
+
+    private static List<RestorePoint> ValidateRestorePoints(DataArchiveReader archive)
+    {
+        var files = new Dictionary<string, ZipArchiveEntry>(StringComparer.Ordinal);
+        foreach (var entry in archive.EntriesIn(BackupsFolder))
+            if (!files.TryAdd(entry.Name, entry))
+                throw new DataArchiveException("The archive contains duplicate restore point files.");
+        var points = new List<RestorePoint>();
+        foreach (var sidecar in files.Values.Where(e => e.Name.EndsWith(".json", StringComparison.Ordinal)))
+        {
+            var info = archive.ReadData<BackupInfo>($"{BackupsFolder}/{sidecar.Name}");
+            if (info is null || !FileBackupService.MatchesSidecar(info, sidecar.Name)
+                || !files.TryGetValue(info.BackupId + ".bin", out var bytes) || bytes.Length != info.SizeBytes)
+                throw new DataArchiveException($"Restore point {sidecar.Name} is incomplete or has invalid metadata.");
+            using var input = bytes.Open();
+            if (!string.Equals(Convert.ToHexString(SHA256.HashData(input)), info.Sha256, StringComparison.OrdinalIgnoreCase))
+                throw new DataArchiveException($"Restore point {sidecar.Name} failed verification.");
+            points.Add(new RestorePoint(bytes, sidecar));
+        }
+        if (points.Count != archive.Manifest.ItemsIn(DataTransfer.RestorePointsSection))
+            throw new DataArchiveException("The archive is missing restore points listed in its manifest.");
+        return points;
+    }
+
+    private static List<RestorePoint> NewRestorePoints(DataArchiveReader archive, string root)
+    {
+        var directory = Path.Combine(root, BackupsFolder);
+        var points = ValidateRestorePoints(archive);
+        points.RemoveAll(p => File.Exists(Path.Combine(directory, p.Sidecar.Name)));
+        foreach (var point in points)
+        {
+            // An interrupted import may already have written the bytes but not the sidecar.
+            var path = Path.Combine(directory, point.Bytes.Name);
+            if (!File.Exists(path)) continue;
+            using var local = File.OpenRead(path);
+            using var incoming = point.Bytes.Open();
+            if (!SHA256.HashData(local).AsSpan().SequenceEqual(SHA256.HashData(incoming)))
+                throw new DataArchiveException($"Restore point {point.Bytes.Name} conflicts with local data.");
+        }
+        return points;
+    }
 
     private static void Extract(ZipArchiveEntry entry, string root, string? folder)
     {

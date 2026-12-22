@@ -216,6 +216,46 @@ public sealed class LivingDexAutopilotTests : IDisposable
     }
 
     [Fact]
+    public async Task FailedSourceRestorationPreservesTheDestinationSave()
+    {
+        var world = Build();
+        Directory.CreateDirectory(Path.Combine(_root, "bank", "index.json.tmp"));
+        var progress = new SyncProgress(p =>
+        {
+            if (p.Phase == LivingDexPhase.RollingBack) world.Access.FailWritesTo = SourceId;
+        });
+        var result = await world.Executor.ApplyAsync(Plan(world), world.Saves, progress);
+
+        Assert.False(result.Committed);
+        Assert.False(result.RolledBack);
+        Assert.Contains("Rollback problem", result.Summary);
+        using var destination = Open(world, DestId);
+        Assert.Contains(Alakazam, BoxSpecies(destination));
+    }
+
+    [Fact]
+    public async Task FailedSourceRestorationPreservesTheBankDeposits()
+    {
+        var world = Build();
+        world.Access.Files[DestId] = Save("Lyra", (0, 0, Bulbasaur), (0, 1, Bulbasaur));
+        var plan = Plan(world, new LivingDexOptions(LivingDexPlanner.BankId));
+        var progress = new SyncProgress(p =>
+        {
+            // Let the first source release its Pokémon. Fail both the second release and the rollback.
+            if (p.Phase == LivingDexPhase.Writing && world.Access.Writes.Count == 1)
+                world.Access.FailWritesTo = p.SaveId;
+            if (p.Phase == LivingDexPhase.RollingBack) world.Access.FailWritesTo = world.Access.Writes.Single();
+        });
+        var result = await world.Executor.ApplyAsync(plan, world.Saves, progress);
+
+        Assert.False(result.Committed);
+        Assert.False(result.RolledBack);
+        Assert.Contains("Rollback problem", result.Summary);
+        Assert.Contains(world.Bank.GetAll(), e => e.Info.Species == Bulbasaur);
+        Assert.Contains(world.Bank.GetAll(), e => e.Info.Species == Kadabra);
+    }
+
+    [Fact]
     public async Task AFailedBankReleaseKeepsTheBankWholeAndRollsTheSavesBack()
     {
         var world = Build();

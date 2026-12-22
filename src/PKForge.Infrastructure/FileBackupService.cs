@@ -119,13 +119,19 @@ public sealed class FileBackupService(string rootDirectory, int maxVersions = 20
         if (!File.Exists(path)) return null;
         try
         {
-            return JsonSerializer.Deserialize<BackupInfo>(File.ReadAllText(path));
+            var info = JsonSerializer.Deserialize<BackupInfo>(File.ReadAllText(path));
+            // Pruning derives paths from the id. Only trust metadata for this exact file.
+            return info is not null && MatchesSidecar(info, Path.GetFileName(path)) ? info : null;
         }
         catch (JsonException)
         {
             return null;
         }
     }
+
+    internal static bool MatchesSidecar(BackupInfo info, string name) =>
+        !string.IsNullOrWhiteSpace(info.BackupId) && !info.BackupId.Contains("..")
+        && info.BackupId.IndexOfAny(['/', '\\', ':', '\0']) < 0 && info.BackupId + ".json" == name;
 
     private string BytesPath(string id) => Path.Combine(_root, id + ".bin");
     private string SidecarPath(string id) => Path.Combine(_root, id + ".json");

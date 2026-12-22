@@ -208,13 +208,28 @@ public sealed class BankTransfersTests : IDisposable
         var steps = new List<string>();
         var outcome = await BankTransfers.MoveAsync(4, "Emerald",
             () => { steps.Add("write"); return Task.FromResult(TransferStep.Done); },
-            () => { steps.Add("release"); throw new IOException("disk full"); },
+            () => { steps.Add("release"); return Task.FromResult(TransferStep.Refused("disk full")); },
             () => { steps.Add("undo"); return Task.FromResult(TransferStep.Refused("read-only")); });
 
         Assert.Equal(["write", "release", "undo"], steps);
         Assert.False(outcome.Success);
         Assert.True(outcome.Duplicated);
         Assert.Contains("both places now hold them", outcome.Message);
+    }
+
+    [Fact]
+    public async Task AnExceptionAfterReleaseKeepsTheOnlyCopy()
+    {
+        using var session = SaveWith(25);
+        var bank = new FileBankService(_root);
+        var outcome = await BankTransfers.DepositAsync(bank, Deposits(session, 1), () =>
+        {
+            session.ReleaseSlot(0, 0);
+            throw new InvalidOperationException("Refresh failed after the source write");
+        });
+
+        Assert.True(outcome.Uncertain);
+        Assert.Equal(25, Assert.Single(bank.GetAll()).Info.Species);
     }
 
     [Fact]

@@ -12,8 +12,7 @@ namespace PKForge.App.Services;
 /// </summary>
 public static class TransferPreviewPrompt
 {
-    private const int MaxChangeLines = 8;
-    private const int MaxWarningLines = 8;
+    private const int LinesPerPage = 5;
 
     /// <summary>
     /// Shows <paramref name="preview"/> and asks whether to send. True when the user
@@ -31,26 +30,27 @@ public static class TransferPreviewPrompt
         }
 
         var detail = preview.Preview;
-        var lines = new List<string> { $"{nickname} → {targetLabel}", string.Empty, detail.Verdict };
-        if (detail.Warnings.Count > 0)
-        {
-            lines.Add(string.Empty);
-            lines.Add(detail.Backwards ? "Warnings (backwards transfer)" : "Warnings");
-            lines.AddRange(detail.Warnings.Take(MaxWarningLines).Select(w => $"• {w}"));
-            if (detail.Warnings.Count > MaxWarningLines)
-                lines.Add($"… and {detail.Warnings.Count - MaxWarningLines} more warnings");
-        }
-        if (detail.Changes.Count > 0)
-        {
-            lines.Add(string.Empty);
-            lines.Add("Changes");
-            lines.AddRange(detail.Changes.Take(MaxChangeLines));
-            if (detail.Changes.Count > MaxChangeLines)
-                lines.Add($"… and {detail.Changes.Count - MaxChangeLines} more");
-        }
-        var risky = detail.Legality == TransferLegality.Illegal || detail.Backwards;
+        var lines = detail.Warnings.Select(w => $"Warning · {w}")
+            .Concat(detail.Changes.Select(c => $"Change · {c}")).ToArray();
+        var pages = Math.Max(1, (lines.Length + LinesPerPage - 1) / LinesPerPage);
+        var risky = detail.Legality == TransferLegality.Illegal || detail.Backwards || detail.Warnings.Count > 0;
         var send = risky ? "Send anyway" : "Send";
-        var choice = await PadMenu.ShowAsync(host, "Transfer preview", string.Join('\n', lines), send, "Cancel");
-        return choice == send;
+        var page = 0;
+        while (true)
+        {
+            var title = pages == 1 ? "Transfer preview" : $"Transfer preview · {page + 1}/{pages}";
+            var summary = $"{nickname} → {targetLabel}\n{detail.Verdict}";
+            if (pages > 1) summary += $"\n{detail.Warnings.Count} warnings · {detail.Changes.Count} changes";
+            var message = string.Join('\n', lines.Skip(page * LinesPerPage).Take(LinesPerPage).Prepend(summary));
+            var options = new List<string>();
+            if (page + 1 < pages) options.Add("Next page");
+            if (page > 0) options.Add("Previous page");
+            options.Add(send);
+            options.Add("Cancel");
+            var choice = await PadMenu.ShowAsync(host, title, message, options.ToArray());
+            if (choice == "Next page") page++;
+            else if (choice == "Previous page") page--;
+            else return choice == send;
+        }
     }
 }

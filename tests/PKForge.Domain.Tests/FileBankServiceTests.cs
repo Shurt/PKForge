@@ -11,6 +11,20 @@ public sealed class FileBankServiceTests : IDisposable
     private static BankEntryInfo Info(int species) => new(species, 0, false, $"#{species}", 5, 8, "t", "PK8");
 
     [Fact]
+    public void TransferredBatchStaysIntactIfAnOriginalChangedOrBecameLocked()
+    {
+        var bank = new FileBankService(_root);
+        var entries = bank.AddMany([new([1], Info(1), 0, 0), new([2], Info(2), 1, 0)]);
+        (Guid, byte[])[] originals = [(entries[0].Id, [1]), (entries[1].Id, [2])];
+        bank.SetBoxLocked(1, true);
+        Assert.False(bank.TryReleaseTransferred(originals));
+        bank.SetBoxLocked(1, false);
+        bank.Replace(entries[1].Id, [3], Info(3));
+        Assert.False(bank.TryReleaseTransferred(originals));
+        Assert.Equal([1, 3], new FileBankService(_root).GetAll().Select(e => e.Info.Species));
+    }
+
+    [Fact]
     public void AddManyLandsTheWholeBatchInOneWrite()
     {
         var bank = new FileBankService(_root);

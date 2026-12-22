@@ -236,6 +236,8 @@ public interface IBankService
     /// <summary>Removes every given entry in one index write (organizer releases); unknown ids
     /// are ignored. Returns how many were released.</summary>
     int RemoveMany(IReadOnlyList<Guid> ids);
+    /// <summary>Releases the entire transferred batch only if every original is unchanged and unlocked.</summary>
+    bool TryReleaseTransferred(IReadOnlyList<(Guid Id, byte[] Data)> originals);
     /// <summary>Replaces an entry's bytes and facts in place, keeping its id, box and slot (edit).</summary>
     void Replace(Guid id, byte[] data, BankEntryInfo info);
     /// <summary>Adds one more empty box.</summary>

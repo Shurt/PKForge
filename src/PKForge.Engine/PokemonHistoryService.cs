@@ -79,6 +79,9 @@ public static class PokemonHistoryService
         var baseline = record.ArrivalFor(fromFormat) is { } arrival ? EntityBytes.Parse(arrival.Bytes(), arrival.Format) : null;
         if (baseline is not null && baseline.GetType() != incoming.GetType()) baseline = null;
         var restored = Restore(old, plain, incoming, baseline, target, saved.Game, fromGame, out var notes);
+        // A copy saved in another game of the same generation can have an unavailable form.
+        if (!target.Personal.IsPresentInGame(restored.Species, restored.Form))
+            return (conversion, new HistoryTripPlan(souls, plain.Species, departed, toGame, false));
         var landed = new TransferConversion(restored, conversion.Backwards, notes);
         return (landed, new HistoryTripPlan([.. souls, .. record.Souls], restored.Species, departed, toGame, true));
     }

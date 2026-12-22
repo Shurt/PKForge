@@ -1,5 +1,7 @@
 using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using PKForge.Domain;
 using PKForge.Infrastructure;
 using Xunit;
@@ -32,7 +34,8 @@ public sealed class DataArchiveTests : IDisposable
         new BankBoxNames(Path.Combine(Old, "bank")).SetMany([(1, "Shinies")]);
         Directory.CreateDirectory(Path.Combine(Old, "backups"));
         File.WriteAllBytes(Path.Combine(Old, "backups", "p1.bin"), [9, 9]);
-        File.WriteAllText(Path.Combine(Old, "backups", "p1.json"), "{}");
+        var point = new BackupInfo("p1", DateTimeOffset.UnixEpoch, Convert.ToHexString(SHA256.HashData(new byte[] { 9, 9 })), "main", "PK8", 8, 2);
+        File.WriteAllText(Path.Combine(Old, "backups", "p1.json"), JsonSerializer.Serialize(point));
         new ItemPresetStore(Path.Combine(Old, "item-presets.json")).Save(new ItemPreset("p1", "Balls", 8, [new("Balls", 4, "Poké Ball", 99)]));
         new JsonSaveIdentityStore(Path.Combine(Old, "save-identities.json")).Set(new SaveIdentity("doc:emerald", DisplayName: "Nuzlocke", ColorKey: null, Hidden: true));
         new InjectedGiftHistory(Path.Combine(Old, "injected-gifts.json")).Record("Emerald|3|0001|Aurora Ticket");
@@ -204,6 +207,65 @@ public sealed class DataArchiveTests : IDisposable
         Assert.Equal([1], bank.LockedBoxes);
         Assert.Equal("Favourites", Assert.Single(bank.BoxGroups).Name);
         Assert.Equal(2, bank.GetAll().Count); // the lock did not refuse the archive's own Pokémon
+    }
+
+    [Fact]
+    public void RestoringIdenticalCopiesPreservesTheirSlotsAndIsRepeatable()
+    {
+        FillOldDevice();
+        var old = new FileBankService(Path.Combine(Old, "bank"));
+        old.AddMany([new([1, 1, 1], Info(25), 2, 7)]);
+        var bytes = ExportOld();
+        ImportInto(New, bytes, out var bank, out _);
+        Assert.Equal([(0, 3), (2, 7)], bank.GetAll().Where(e => e.Info.Species == 25).Select(e => (e.Box, e.Slot)));
+        Assert.Equal(0, ImportInto(New, bytes, out _, out _).BankImported);
+        bank.Remove(bank.GetAll().First(e => e.Info.Species == 25).Id);
+        Assert.Equal(1, ImportInto(New, bytes, out _, out _).BankImported);
+    }
+
+    [Fact]
+    public void ImportPreservesLocksOnEmptyBoxes()
+    {
+        FillOldDevice();
+        new FileBankService(Path.Combine(New, "bank")).SetBoxLocked(0, true);
+        var result = ImportInto(New, ExportOld(), out var bank, out _);
+        Assert.False(result.BankKeptLayout);
+        Assert.Contains(0, bank.LockedBoxes);
+        Assert.Equal(2, result.BankImported);
+        Assert.DoesNotContain(bank.GetAll(), e => e.Box == 0);
+    }
+
+    [Fact]
+    public void BackupIncludesTheBankRecoveredFromItsPreviousIndex()
+    {
+        FillOldDevice();
+        var root = Path.Combine(Old, "bank");
+        File.Move(Path.Combine(root, "index.json"), Path.Combine(root, "index.json.bak"));
+        using var output = new MemoryStream();
+        var manifest = ExportTo(output);
+        DataArchive.Verify(new MemoryStream(output.ToArray()), manifest, Old);
+        Assert.Equal(2, ImportInto(New, output.ToArray(), out _, out _).BankImported);
+    }
+
+    [Theory]
+    [InlineData("bytes")]
+    [InlineData("missing")]
+    [InlineData("sidecar")]
+    public void BadRestorePointsAreRefusedBeforeImport(string damage)
+    {
+        FillOldDevice();
+        var dir = Path.Combine(Old, "backups");
+        if (damage == "bytes") File.WriteAllBytes(Path.Combine(dir, "p1.bin"), [8, 8]);
+        if (damage == "missing") File.Delete(Path.Combine(dir, "p1.bin"));
+        if (damage == "sidecar")
+        {
+            var path = Path.Combine(dir, "p1.json");
+            File.WriteAllText(path, File.ReadAllText(path).Replace("p1", "other"));
+        }
+        var bytes = ExportOld();
+        Assert.Throws<DataArchiveException>(() => ImportInto(New, bytes, out _, out _));
+        Assert.False(File.Exists(Path.Combine(New, "bank", "index.json")));
+        Assert.False(Directory.Exists(Path.Combine(New, "backups")));
     }
 
     [Fact]

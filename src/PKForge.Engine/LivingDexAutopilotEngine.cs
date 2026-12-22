@@ -193,7 +193,7 @@ public sealed class LivingDexStaging : IDisposable
     internal Dictionary<string, SaveState> Saves { get; } = new(StringComparer.Ordinal);
     internal List<BankAdd> BankAdds { get; } = [];
     internal List<(Guid Id, SlotRef From, SlotRef To)> BankArranges { get; } = [];
-    internal List<Guid> BankRemovals { get; } = [];
+    internal List<(Guid Id, byte[] Data)> BankRemovals { get; } = [];
     internal List<LivingDexStepOutcome> Outcomes { get; } = [];
 
     public IReadOnlyList<LivingDexStepOutcome> StepOutcomes => Outcomes;
@@ -336,7 +336,7 @@ public sealed class LivingDexExecutor(
         byte[] bytes;
         string? format; // the exact entity format: same-size formats cannot be told apart from bytes
         LivingDexStaging.SaveState? source = null;
-        Guid? bankId = null;
+        (Guid Id, byte[] Data)? bankOriginal = null;
 
         // ── Take the Pokémon (verify it is still exactly the one planned) ──
         if (step.SourceId == LivingDexPlanner.BankId)
@@ -346,7 +346,7 @@ public sealed class LivingDexExecutor(
                 return Fail(step, "That Bank entry changed since the plan.");
             bytes = bank.GetData(id);
             format = fact.Info.Format;
-            bankId = id;
+            bankOriginal = (id, bytes);
         }
         else
         {
@@ -420,7 +420,7 @@ public sealed class LivingDexExecutor(
             source.Scope.Add(new SlotRef(holding.Box, holding.Slot));
             source.Outgoing++;
         }
-        else if (bankId is { } removal)
+        else if (bankOriginal is { } removal)
         {
             staging.BankRemovals.Add(removal);
         }
@@ -471,7 +471,7 @@ public sealed class LivingDexExecutor(
         var plan = staging.Plan;
         var written = new List<(LivingDexStaging.SaveState State, byte[] Candidate)>();
         var backups = new Dictionary<string, string>(StringComparer.Ordinal);
-        var bankAdded = new List<Guid>();
+        var bankAdded = new List<(Guid Id, byte[] Data)>();
         var bankArranged = false;
         string? writingDocumentId = null;
 
@@ -497,7 +497,7 @@ public sealed class LivingDexExecutor(
                 bankArranged = staging.BankArranges.Count > 0;
                 // One index write lands every add in its planned slot, or none of them.
                 bankAdded.AddRange(bank!.AddMany([.. staging.BankAdds.Select(add => new BankDeposit(add.Data, add.Info, add.Slot.Box, add.Slot.Slot))])
-                    .Select(entry => entry.Id));
+                    .Select((entry, i) => (entry.Id, staging.BankAdds[i].Data)));
                 done++;
             }
 
@@ -527,7 +527,8 @@ public sealed class LivingDexExecutor(
             {
                 // Bank → save: the Bank lets go only once the destination holds the Pokémon.
                 progress?.Report(new LivingDexProgress(LivingDexPhase.Writing, done, total, "Releasing moved Bank entries…", SaveId: LivingDexPlanner.BankId));
-                bank!.RemoveMany(staging.BankRemovals);
+                if (!bank!.TryReleaseTransferred(staging.BankRemovals))
+                    throw new LivingDexAbortException("A Bank entry was changed or locked during the run.");
                 done++;
             }
         }
@@ -553,7 +554,8 @@ public sealed class LivingDexExecutor(
             var rollbackError = await RollbackAsync(written, bankAdded, bankArranged ? staging.BankArranges : []).ConfigureAwait(false);
             staging.Committed = true;
             var outcomes = staging.Outcomes.Select(o => o.Status == LivingDexStepStatus.Staged
-                ? o with { Status = LivingDexStepStatus.Failed, Message = cancelled ? "Cancelled." : "Undone." } : o).ToList();
+                ? o with { Status = LivingDexStepStatus.Failed, Message = rollbackError is not null
+                    ? "Rollback incomplete. Check both places." : cancelled ? "Cancelled." : "Undone." } : o).ToList();
             var summary = cancelled ? "Cancelled." : $"Stopped: {error.Message}";
             if (error is SaveWriteFailedException failedWrite)
             {
@@ -564,9 +566,9 @@ public sealed class LivingDexExecutor(
             }
             else if (rollbackError is null)
                 summary += rolledBack ? " Every save was put back exactly as it was." : " Nothing was written.";
-            if (rollbackError is not null) summary += $" Rollback problem: {rollbackError} Use Restore points to recover.";
+            if (rollbackError is not null) summary += $" Rollback problem: {rollbackError} Check both places for duplicates before using Restore points.";
             progress?.Report(new LivingDexProgress(LivingDexPhase.Finished, total, total, summary));
-            return new LivingDexRunResult(false, rolledBack, summary, outcomes, backups, plan.CoveredBefore, plan.CoveredBefore, error.Message);
+            return new LivingDexRunResult(false, rolledBack && rollbackError is null, summary, outcomes, backups, plan.CoveredBefore, plan.CoveredBefore, error.Message);
         }
 
         // Pokémon History learns the run's trips only now that every save holding them is written.
@@ -595,7 +597,7 @@ public sealed class LivingDexExecutor(
             if (locked.Contains(from.Box)) return from.Box;
             if (locked.Contains(to.Box)) return to.Box;
         }
-        var removing = staging.BankRemovals.ToHashSet();
+        var removing = staging.BankRemovals.Select(e => e.Id).ToHashSet();
         return bank.GetAll().FirstOrDefault(e => removing.Contains(e.Id) && locked.Contains(e.Box))?.Box;
     }
 
@@ -615,9 +617,8 @@ public sealed class LivingDexExecutor(
     /// <summary>Puts every written save back to its original bytes (newest first) and undoes the Bank.
     /// Returns the first problem, or null when everything was restored.</summary>
     private async Task<string?> RollbackAsync(List<(LivingDexStaging.SaveState State, byte[] Candidate)> written,
-        List<Guid> bankAdded, IReadOnlyList<(Guid Id, SlotRef From, SlotRef To)> arranged)
+        List<(Guid Id, byte[] Data)> bankAdded, IReadOnlyList<(Guid Id, SlotRef From, SlotRef To)> arranged)
     {
-        string? problem = null;
         for (var i = written.Count - 1; i >= 0; i--)
         {
             var (state, candidate) = written[i];
@@ -630,19 +631,21 @@ public sealed class LivingDexExecutor(
             }
             catch (Exception error)
             {
-                problem ??= $"{state.Save.GameLabel}: {error.Message}";
+                // A source may still be empty. Never undo a destination that may hold the only copies.
+                return $"{state.Save.GameLabel}: {error.Message}";
             }
         }
         try
         {
-            if (bankAdded.Count > 0) bank?.RemoveMany(bankAdded);
+            if (bankAdded.Count > 0 && !bank!.TryReleaseTransferred(bankAdded))
+                return "A deposit changed or was locked. The Bank kept the batch.";
             if (arranged.Count > 0) bank?.Place([.. arranged.Select(a => (a.Id, a.From.Box, a.From.Slot))]);
         }
         catch (Exception error)
         {
-            problem ??= $"Bank: {error.Message}";
+            return $"Bank: {error.Message}";
         }
-        return problem;
+        return null;
     }
 
     private static string ChangeLine(LivingDexStaging.SaveState state) =>

@@ -45,6 +45,16 @@ public sealed class FileBankService : IBankService
         get { lock (_gate) return _boxCount; }
     }
 
+    /// <summary>The index that actually opened, including recovery from index.json.bak.</summary>
+    internal string? IndexForArchive()
+    {
+        lock (_gate)
+        {
+            if (_indexUnreadable) throw new DataArchiveException("The Bank index could not be read. Check the Bank before trying again.");
+            return _lastGoodIndexJson;
+        }
+    }
+
     public BankEntry Add(byte[] data, BankEntryInfo info)
     {
         lock (_gate)
@@ -220,6 +230,17 @@ public sealed class FileBankService : IBankService
                 SaveIndex();
                 return 0;
             });
+        }
+    }
+
+    public bool TryReleaseTransferred(IReadOnlyList<(Guid Id, byte[] Data)> originals)
+    {
+        lock (_gate)
+        {
+            var available = _entries.Where(e => !_locked.Contains(e.Box)).Select(e => e.Id).ToHashSet();
+            foreach (var (id, data) in originals)
+                if (!available.Remove(id) || !GetData(id).AsSpan().SequenceEqual(data)) return false;
+            return RemoveMany([.. originals.Select(o => o.Id)]) == originals.Count;
         }
     }
 

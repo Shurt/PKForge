@@ -785,7 +785,11 @@ public partial class BoxBrowserViewModel : ObservableObject, IBoxPager
                 ? new GenerationOutcome(false, refusal)
                 : new GenerationOutcome(true, changeDescription),
             Math.Max(0, SelectedSlot), refreshSlot: false, changeDescription: changeDescription, action: SaveAction.Move);
-        AfterRelease(step.IsDone, [.. departures.Select(d => (d.Slot.Box, d.Slot.Slot))]);
+        try { AfterRelease(step.IsDone, [.. departures.Select(d => (d.Slot.Box, d.Slot.Slot))]); }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            AppLog.Error("transfer", "Could not refresh the box after a transfer", error);
+        }
         return step;
     }
 

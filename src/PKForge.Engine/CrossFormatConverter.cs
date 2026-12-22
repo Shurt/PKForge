@@ -64,7 +64,8 @@ public static class CrossFormatConverter
         // bytes cross as they are, read against the destination's own tables.
         if (source is PB8 && (destType == typeof(PB8) || destType == typeof(PB8LUMI)))
         {
-            return new TransferConversion(ReceivedBy(AtLevelOf(source, AsBdsp(source, destType == typeof(PB8LUMI))), target), false, []);
+            var arrived = AtLevelOf(source, AsBdsp(source, destType == typeof(PB8LUMI)));
+            return SameFormat(arrived, target, out refusal);
         }
 
         // PKHeX has no route into or out of Luminescent Platinum: what Brilliant Diamond also has

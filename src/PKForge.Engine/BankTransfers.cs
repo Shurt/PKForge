@@ -221,14 +221,18 @@ public static class BankTransfers
             return new BatchTransferOutcome(true, $"Copied {Count(count)} to {destination}.");
         }
 
-        var release = await Run(releaseSource);
+        // A callback can throw after the source write, for example while refreshing the UI.
+        // Only an explicit refusal proves that it is safe to delete the destination copies.
+        TransferStep release;
+        try { release = await releaseSource(); }
+        catch (Exception error) when (error is not OutOfMemoryException) { release = TransferStep.Uncertain(error.Message); }
         if (release.Result != TransferStepResult.Refused) remember?.Invoke(); // the destination keeps them
         if (release.IsDone)
             return new BatchTransferOutcome(true, $"Moved {Count(count)} to {destination}.");
         if (release.Result == TransferStepResult.Uncertain)
             // The source may already have let go: the destination's copies could be the only ones left.
             return new BatchTransferOutcome(false,
-                $"{Count(count)} reached {destination}, but the save they came from could not be verified afterwards. " +
+                $"{Count(count)} reached {destination}, but their removal from the source could not be verified. " +
                 $"{destination} keeps them; the originals may still be there too. {release.Reason}", Duplicated: true, Uncertain: true);
 
         var undo = await Run(undoDestination);
@@ -268,7 +272,7 @@ public static class BankTransfers
                 return Step(TransferStep.Done);
             },
             releaseFromSave,
-            () => Step(RemoveAll(bank, [.. added.Select(e => e.Id)])));
+            () => Step(ReleaseBankCopies(bank, [.. added.Select((e, i) => (e.Id, deposits[i].Data))])));
     }
 
     /// <summary>Bank → save: <paramref name="writeSave"/> places the batch in one save write, then
@@ -286,7 +290,7 @@ public static class BankTransfers
         if (WhyTheyCannotLeave(bank, ids, items) is { } stuck)
             return Task.FromResult(new BatchTransferOutcome(false, $"Nothing was sent. {stuck}"));
         return MoveAsync(ids.Count, destination, writeSave,
-            () => Step(WhyTheyCannotLeave(bank, ids, items) is { } reason ? TransferStep.Refused(reason) : RemoveAll(bank, ids)),
+            () => Step(ReleaseBankCopies(bank, [.. ids.Select((id, i) => (id, items[i].Data))])),
             undoSave, remember);
     }
 
@@ -304,15 +308,18 @@ public static class BankTransfers
         return null;
     }
 
-    /// <summary>The Bank lets a batch go in one index write. A write that fails changes nothing; one
-    /// that let go of only some of them must not be answered by undoing the other side.</summary>
-    private static TransferStep RemoveAll(IBankService bank, IReadOnlyList<Guid> ids)
+    private static TransferStep ReleaseBankCopies(IBankService bank, IReadOnlyList<(Guid Id, byte[] Data)> originals)
     {
-        var removed = bank.RemoveMany(ids);
-        if (removed == ids.Count) return TransferStep.Done;
-        return removed == 0
-            ? TransferStep.Refused("the Bank kept them")
-            : TransferStep.Uncertain($"The Bank let go of only {removed} of {ids.Count}.");
+        try
+        {
+            return bank.TryReleaseTransferred(originals) ? TransferStep.Done
+                : TransferStep.Refused("a Bank entry changed or was locked");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            // The Bank publishes its index atomically. A failed index write leaves the originals in place.
+            return TransferStep.Refused(error.Message);
+        }
     }
 
     private static Task<TransferStep> Step(TransferStep step) => Task.FromResult(step);
