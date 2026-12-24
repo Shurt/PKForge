@@ -98,6 +98,95 @@ public static class EventGallery
         repaint();
     }
 
+    internal static async Task ReceiveEnglishAsync(Grid host, BoxBrowserViewModel viewModel, ISaveEngineSession session,
+        IReadOnlySet<int>? lockedBoxes)
+    {
+        const string title = "Receive English gifts";
+        var services = IPlatformApplication.Current?.Services;
+        if (services is null) return;
+        var history = services.GetRequiredService<InjectedGiftHistory>();
+        var games = session.GameNames.ToArray();
+        if (games.Length == 0) return;
+        var index = games.Length == 1 ? 0 : Array.IndexOf(games,
+            await PadMenu.ShowAsync(host, title, "Which game is this save from?", games));
+        if (index < 0) return;
+
+        const string shiny = "Guaranteed shiny";
+        const string own = "My OT";
+        const string both = "Guaranteed shiny + my OT";
+        var filter = await PadMenu.ShowAsync(host, title,
+            $"{games[index]} · Choose English Pokémon gifts to preview. My OT matches this save’s trainer.",
+            "All English gifts", shiny, own, both);
+        if (filter is null) return;
+
+        var loading = LoadingOverlay.Show(host, title, "Checking cards and empty box slots…");
+        Engine.EnglishGiftBatch? batch;
+        try
+        {
+            batch = await Task.Run(() => EventArchive.EnsureAllLoaded(loading.Cancellation.Token)
+                ? Engine.EnglishGiftBatch.Prepare(session, index, filter is shiny or both, filter is own or both, lockedBoxes)
+                : null);
+            if (loading.Cancellation.IsCancellationRequested) return;
+        }
+        catch (OperationCanceledException) { return; }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            viewModel.Status = $"Could not preview gifts: {error.Message}";
+            return;
+        }
+        finally { loading.Close(); }
+
+        if (batch is null)
+        {
+            await PadMenu.ShowAsync(host, title, "The event archive could not be loaded. Nothing changed.", "OK");
+            return;
+        }
+        var heading = $"{games[index]} · {filter}";
+        var injected = batch.CountInjected(history);
+        var skipped = 0;
+        if (injected > 0)
+        {
+            var remaining = batch.Count - injected;
+            const string includeAll = "Include previously injected";
+            var choice = await PadMenu.ShowAsync(host, title,
+                $"{heading}\n{injected} of {batch.Count} matches were already injected on this device for this game. " +
+                $"History is shared across saves of {games[index]}.",
+                remaining == 0 ? "No new gifts · Close" : $"New only ({remaining})", includeAll);
+            if (choice is null) return;
+            if (choice != includeAll)
+            {
+                if (remaining == 0) return;
+                skipped = batch.ExcludeInjected(history);
+            }
+        }
+
+        var summary = $"{heading}\n{batch.Count} matching gifts · {batch.Available} available slots.";
+        if (skipped > 0) summary += $" Skipped {skipped} previously injected gifts.";
+        else if (injected > 0) summary += $" Includes {injected} previously injected gifts.";
+        if (batch.Failed > 0) summary += $" Skipped {batch.Failed} unreadable cards.";
+        if (!batch.Fits)
+        {
+            var note = batch.Count == 0 ? "No gifts match." : $"Free {batch.Count - batch.Available} more slots to receive them all.";
+            await PadMenu.ShowAsync(host, title, $"{summary}\n{note} Nothing changed.", "OK");
+            return;
+        }
+
+        if (!await PadMenu.ConfirmAsync(host, title,
+            $"{summary}\nFill empty, unlocked slots in box order?",
+            $"Receive {batch.Count}")) return;
+        if (!await viewModel.RunMutationAsync(batch.Apply, 0, refreshSlot: false, action: SaveAction.InjectEvent)) return;
+        viewModel.RefreshAllSlots();
+
+        try
+        {
+            await Task.Run(() => batch.RecordHistory(history, services.GetService<IEventReceiptStore>()));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            viewModel.Status += " Some event receipts could not be saved.";
+        }
+    }
+
     internal static string SpeciesName(IGameDataService data, int species) =>
         (uint)species < (uint)data.SpeciesNames.Count ? data.SpeciesNames[species] : $"#{species}";
 

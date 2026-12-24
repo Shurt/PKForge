@@ -29,6 +29,23 @@ public sealed class EventReceiptTests : IDisposable
     }
 
     [Fact]
+    public void BatchCombinesSharedFingerprintsAndValidatesBeforeSaving()
+    {
+        var path = Path.Combine(_root, "receipts.json");
+        var store = new JsonEventReceiptStore(path);
+        store.RecordMany([(Fingerprint, [SourceA]), (Fingerprint, [SourceB])]);
+        var before = File.ReadAllBytes(path);
+        var receipt = new JsonEventReceiptStore(path).Find(Fingerprint)!;
+        Assert.True(receipt.Ambiguous);
+        Assert.Equal(new[] { SourceA, SourceB }, receipt.SourcePaths);
+
+        var other = new string('b', 64);
+        Assert.Throws<ArgumentException>(() => store.RecordMany([(other, [SourceA]), ("bad", [SourceB])]));
+        Assert.Null(store.Find(other));
+        Assert.Equal(before, File.ReadAllBytes(path));
+    }
+
+    [Fact]
     public void CorruptLedgerRemainsUntouchedAndUnavailable()
     {
         Directory.CreateDirectory(_root);

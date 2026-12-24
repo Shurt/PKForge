@@ -13,7 +13,7 @@ public sealed record WonderCardSource(
     string Number, string Games, string Name, string? Language, string? Region,
     IReadOnlyList<string> Tags, string Collection)
 {
-    private static readonly Regex Numbered = new(@"^(?<num>[\d-]{2,})\s+(?<games>\S+?)\s*-\s+(?<rest>.+)$", RegexOptions.CultureInvariant);
+    private static readonly Regex Numbered = new(@"^(?<num>[\d-]{2,})\s+(?<games>\S+?)(?:\s+\[(?<variant>[^\]]+)\])?\s*-\s+(?<rest>.+)$", RegexOptions.CultureInvariant);
     private static readonly Regex Trailing = new(@"\s*\((?<tag>[^()]*)\)\s*$", RegexOptions.CultureInvariant);
     private static readonly HashSet<string> Regions = new(StringComparer.OrdinalIgnoreCase)
     { "NA", "EU", "UK", "AU", "US", "JP", "KR", "TW", "HK", "PAL", "SEA", "LATAM" };
@@ -53,6 +53,7 @@ public sealed record WonderCardSource(
 
         string? region = null;
         var tags = new List<string>();
+        if (numbered.Groups["variant"].Success) tags.Add(numbered.Groups["variant"].Value);
         rest = rest.Trim();
         while (Trailing.Match(rest) is { Success: true } tail)
         {

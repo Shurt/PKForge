@@ -42,7 +42,17 @@ Not affiliated with Nintendo, Game Freak, or The Pokémon Company.
   result for its trainer/file details. It is read-only and does not switch saves.
 - **Browse and inject events.** The full Mystery Gift database is bundled and works
   offline. Browse Wonder Cards from old distributions and inject them straight into
-  your save.
+  your save. For bulk receiving, open **Save data → Wonder cards → Receive English gifts**.
+  Choose all English Pokémon gifts, guaranteed shinies, gifts with your own OT, or both
+  filters together. PKForge checks the receiving game and the Pokémon’s language,
+  including multilingual cards that deliver an English Pokémon. It skips item cards.
+  When any matches were already injected, choose **New only** to skip them or
+  **Include previously injected** to receive another copy. This uses the event gallery’s
+  local history, shared across saves of the same game edition. Clearing the gallery’s
+  received marks also resets this filter’s history.
+  Review the count before confirming. Gifts fill empty, unlocked slots from Box 1 onward
+  in a single save operation with a restore point. Let’s Go appends to its storage list.
+  If the selected gifts won’t all fit, nothing changes.
 - **Edit the bag.** The bag editor handles any pouch, any item, any quantity, with
   presets and one-tap refills.
 - **Edit the trainer.** Change your name, IDs, money, and gender on the trainer card,

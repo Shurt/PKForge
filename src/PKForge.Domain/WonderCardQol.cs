@@ -58,7 +58,17 @@ public sealed class InjectedGiftHistory
     /// number, title) plus the game it was injected into. The gallery's receive index is
     /// deliberately not part of it - archives grow, indices shift.</summary>
     public static string KeyFor(EventGift gift, EventGiftSaveProfile profile) =>
-        $"{profile.GameLabel}|{gift.Generation}|{gift.CardId:0000}|{gift.Title}";
+        KeyFor(profile.GameLabel, gift.Generation, gift.CardId, gift.Title);
+
+    public static string KeyFor(string game, int generation, int cardId, string title) =>
+        $"{game}|{generation}|{cardId:0000}|{title}";
+
+    public void RecordMany(IEnumerable<string> keys)
+    {
+        var before = _injected.Count;
+        _injected.UnionWith(keys);
+        if (_injected.Count != before) Save();
+    }
 
     public void Record(string key)
     {

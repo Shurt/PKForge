@@ -80,19 +80,20 @@ public sealed class JsonEventReceiptStore : IEventReceiptStore
         }
     }
 
-    public void Record(string entityFingerprint, IReadOnlyList<string> sourcePaths)
+    public void Record(string entityFingerprint, IReadOnlyList<string> sourcePaths) =>
+        RecordMany([(entityFingerprint, sourcePaths)]);
+
+    public void RecordMany(IEnumerable<(string Fingerprint, IReadOnlyList<string> Sources)> entries)
     {
-        if (!EventObservationRules.IsFingerprint(entityFingerprint)) throw new ArgumentException("Invalid entity fingerprint.", nameof(entityFingerprint));
-        if (sourcePaths.Count == 0 || sourcePaths.Any(p => !EventObservationRules.IsSourcePath(p)))
-            throw new ArgumentException("Receipts require exact Gallery paths.", nameof(sourcePaths));
-        lock (_gate)
+        var batch = new Dictionary<string, EventReceipt>(StringComparer.Ordinal);
+        foreach (var (fingerprint, sources) in entries)
         {
-            if (!IsAvailable) throw new IOException("The event receipt ledger could not be read.");
-            Save(new Dictionary<string, EventReceipt>(_receipts, StringComparer.Ordinal)
-            {
-                [entityFingerprint] = Combine(_receipts.GetValueOrDefault(entityFingerprint), sourcePaths, ambiguous: false),
-            });
+            if (!EventObservationRules.IsFingerprint(fingerprint)) throw new ArgumentException("Invalid entity fingerprint.", nameof(entries));
+            if (sources.Count == 0 || sources.Any(p => !EventObservationRules.IsSourcePath(p)))
+                throw new ArgumentException("Receipts require exact Gallery paths.", nameof(entries));
+            batch[fingerprint] = Combine(batch.GetValueOrDefault(fingerprint), sources, ambiguous: false);
         }
+        if (batch.Count > 0) Merge(batch);
     }
 
     private void Save(Dictionary<string, EventReceipt> next)

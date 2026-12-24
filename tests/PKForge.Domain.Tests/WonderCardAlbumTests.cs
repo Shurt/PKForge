@@ -49,6 +49,10 @@ public sealed class WonderCardAlbumTests
         Assert.Equal("SPA", source.Language);
         Assert.Equal(["F", "C"], source.Tags);
 
+        var local = WonderCardSource.Parse("Wondercards/ENG/0033 B [LW] - SPR2012 Zekrom (ENG).pgf")!;
+        Assert.Equal("B", local.Games);
+        Assert.Equal(["LW"], local.Tags);
+
         var ranked = WonderCardSource.Parse("SwSh/Wondercards/Ranked Battles/Doubles S4/0007 SWSH - Doubles S4 Item Gold Bottle Cap.wc8")!;
         Assert.Null(ranked.Language);
         Assert.Equal("Ranked Battles / Doubles S4", ranked.Collection);
