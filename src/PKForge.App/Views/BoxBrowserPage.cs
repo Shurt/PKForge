@@ -2430,9 +2430,19 @@ public sealed partial class BoxBrowserPage : ContentPage, IPadPagingHandler, IPa
             {
                 var wonderChoice = await PadMenu.ShowAsync(_hostGrid, "Wonder cards", Note(null),
                     Menu(Allowed(SaveAction.InjectEvent, new PadOption("Event gallery", IconPath: "events")),
+                        EnglishGiftBatch.IsSupported(session)
+                            ? Allowed(SaveAction.InjectEvent, new PadOption("Receive English gifts", IconPath: "events",
+                                Detail: "Preview all, shiny or your OT. Empty slots only.")) : null,
                         new PadOption("In-save inbox", IconPath: "inbox", Detail: "Cards the game hands out, and its received flags."),
                         Engine.KeyItemEventService.IsSupported(session) ? new PadOption("Key item events", IconPath: "key") : null,
                         Engine.SaveBlockEditorService.IsSupported(session) ? new PadOption("Save blocks", IconPath: "blocks") : null));
+                if (wonderChoice == "Receive English gifts")
+                {
+                    var locked = DocumentId is { } id ? Protection.LockedBoxes(id) : null;
+                    await EventGallery.ReceiveEnglishAsync(_hostGrid, _viewModel, session, locked);
+                    _canvas.InvalidateSurface();
+                    return;
+                }
                 if (wonderChoice == "In-save inbox")
                 {
                     await MysteryGiftInboxEditor.ShowAsync(_hostGrid, session, _viewModel);

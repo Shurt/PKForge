@@ -8,6 +8,7 @@ public interface IEventReceiptStore
     bool IsAvailable { get; }
     EventReceipt? Find(string entityFingerprint);
     void Record(string entityFingerprint, IReadOnlyList<string> sourcePaths);
+    void RecordMany(IEnumerable<(string Fingerprint, IReadOnlyList<string> Sources)> entries);
 }
 
 public static class EventObservationRules

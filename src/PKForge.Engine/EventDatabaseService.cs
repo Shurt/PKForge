@@ -213,7 +213,7 @@ public sealed class EventDatabaseService : IEventDatabaseService
     /// PGFs and gen 6/7 wonder cards carry a RestrictLanguage byte (0 = every language).
     /// Gen 4 cards have none and gen 8+ cards are multilingual (per-language OT slots that
     /// the receive path resolves itself), so both report 0 = never blocked by language.</summary>
-    private static int CardLanguage(MysteryGift gift) => gift switch
+    internal static int CardLanguage(MysteryGift gift) => gift switch
     {
         PGF pgf => pgf.RestrictLanguage,
         WC6 wc6 => wc6.RestrictLanguage,
@@ -372,7 +372,7 @@ public sealed class EventDatabaseService : IEventDatabaseService
         string.Concat(name.Select(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_' or ' ' ? c : '_')).Trim();
 
     /// <summary>The context-correct gift table, in a stable order (indices are gift ids).</summary>
-    private static IReadOnlyList<MysteryGift> GetRawGifts(SaveFile save) => save.Context switch
+    internal static IReadOnlyList<MysteryGift> GetRawGifts(SaveFile save) => save.Context switch
     {
         // MGDB is PKHeX's embedded database; EGDB holds the EventsGallery folders loaded
         // at runtime (EventArchive), which carry every language and later additions.
@@ -385,6 +385,7 @@ public sealed class EventDatabaseService : IEventDatabaseService
         EntityContext.Gen8a => [.. EncounterEvent.MGDB_G8A, .. EncounterEvent.EGDB_G8A],
         EntityContext.Gen8b => [.. EncounterEvent.MGDB_G8B, .. EncounterEvent.EGDB_G8B],
         EntityContext.Gen9 => [.. EncounterEvent.MGDB_G9, .. EncounterEvent.EGDB_G9],
+        EntityContext.Gen9a => [.. EncounterEvent.MGDB_G9A, .. EncounterEvent.EGDB_G9A],
         _ => [],
     };
 }
