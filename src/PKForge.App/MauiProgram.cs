@@ -31,7 +31,8 @@ public static class MauiProgram
                 // Best displayed at font-size 16 or multiples (it is a pixel font).
                 fonts.AddFont("NDS12.ttf", "PixelUI");
             });
-        builder.Services.AddSingleton<ISaveEngine, SaveEngine>();
+        // Pokémon History reaches every save session the engine opens, and only while it is on.
+        builder.Services.AddSingleton<ISaveEngine>(_ => new SaveEngine { History = Services.PokemonHistorySetting.Active });
         builder.Services.AddSingleton<IGameDataService, GameDataService>();
         builder.Services.AddSingleton<TrainerProfileStore>();
         builder.Services.AddSingleton<IGenerationOwnershipSettings>(sp => sp.GetRequiredService<TrainerProfileStore>());
@@ -55,6 +56,8 @@ public static class MauiProgram
             });
             return bank;
         });
+        builder.Services.AddSingleton(_ => new PKForge.Infrastructure.ItemBankStore(Path.Combine(FileSystem.AppDataDirectory, "item-bank")));
+        builder.Services.AddSingleton<IItemBankStore>(sp => sp.GetRequiredService<PKForge.Infrastructure.ItemBankStore>());
         builder.Services.AddSingleton<InjectedGiftHistory>(_ =>
             new InjectedGiftHistory(Path.Combine(FileSystem.AppDataDirectory, "injected-gifts.json")));
         builder.Services.AddSingleton<ISaveIdentityStore>(_ =>

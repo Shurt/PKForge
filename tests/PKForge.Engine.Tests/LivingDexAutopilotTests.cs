@@ -195,7 +195,7 @@ public sealed class LivingDexAutopilotTests : IDisposable
     }
 
     [Fact]
-    public async Task PartialWriteKeepsRecoveryBackupAndDoesNotClaimFullRollback()
+    public async Task AnUnverifiedSourceWriteKeepsTheDestinationsCopies()
     {
         var world = Build();
         var plan = Plan(world);
@@ -205,11 +205,54 @@ public sealed class LivingDexAutopilotTests : IDisposable
         var result = await world.Executor.ApplyAsync(plan, world.Saves);
 
         Assert.False(result.Committed);
-        Assert.Equal(world.DestOriginal, world.Access.Files[DestId]);
+        Assert.False(result.RolledBack);
+        // The source may have let its Pokémon go: the destination's copies could be the only ones.
+        Assert.NotEqual(world.DestOriginal, world.Access.Files[DestId]);
+        Assert.Contains("only copies", result.Summary);
         Assert.Equal(16, world.Access.Files[SourceId].Length);
         Assert.Contains("may need restoration", result.Summary);
         Assert.DoesNotContain("Every save was put back", result.Summary);
         Assert.Equal(world.SourceOriginal, (await world.Backups.ReadAsync(result.BackupIds[SourceId])).ToArray());
+    }
+
+    [Fact]
+    public async Task FailedSourceRestorationPreservesTheDestinationSave()
+    {
+        var world = Build();
+        Directory.CreateDirectory(Path.Combine(_root, "bank", "index.json.tmp"));
+        var progress = new SyncProgress(p =>
+        {
+            if (p.Phase == LivingDexPhase.RollingBack) world.Access.FailWritesTo = SourceId;
+        });
+        var result = await world.Executor.ApplyAsync(Plan(world), world.Saves, progress);
+
+        Assert.False(result.Committed);
+        Assert.False(result.RolledBack);
+        Assert.Contains("Rollback problem", result.Summary);
+        using var destination = Open(world, DestId);
+        Assert.Contains(Alakazam, BoxSpecies(destination));
+    }
+
+    [Fact]
+    public async Task FailedSourceRestorationPreservesTheBankDeposits()
+    {
+        var world = Build();
+        world.Access.Files[DestId] = Save("Lyra", (0, 0, Bulbasaur), (0, 1, Bulbasaur));
+        var plan = Plan(world, new LivingDexOptions(LivingDexPlanner.BankId));
+        var progress = new SyncProgress(p =>
+        {
+            // Let the first source release its Pokémon. Fail both the second release and the rollback.
+            if (p.Phase == LivingDexPhase.Writing && world.Access.Writes.Count == 1)
+                world.Access.FailWritesTo = p.SaveId;
+            if (p.Phase == LivingDexPhase.RollingBack) world.Access.FailWritesTo = world.Access.Writes.Single();
+        });
+        var result = await world.Executor.ApplyAsync(plan, world.Saves, progress);
+
+        Assert.False(result.Committed);
+        Assert.False(result.RolledBack);
+        Assert.Contains("Rollback problem", result.Summary);
+        Assert.Contains(world.Bank.GetAll(), e => e.Info.Species == Bulbasaur);
+        Assert.Contains(world.Bank.GetAll(), e => e.Info.Species == Kadabra);
     }
 
     [Fact]
@@ -288,6 +331,22 @@ public sealed class LivingDexAutopilotTests : IDisposable
         Assert.Equal([Pikachu, Kadabra], BoxSpecies(source));
         using var dest = Open(world, DestId);
         Assert.Equal([Bulbasaur], BoxSpecies(dest));
+    }
+
+    [Fact]
+    public async Task ALockedBankBoxStopsTheRunBeforeAnythingIsWritten()
+    {
+        var world = Build();
+        var plan = Plan(world, new LivingDexOptions(LivingDexPlanner.BankId));
+        var before = world.Bank.GetAll();
+        world.Bank.SetBoxLocked(plan.BankStartBox, true);
+
+        var result = await world.Executor.ApplyAsync(plan, world.Saves);
+
+        Assert.False(result.Committed);
+        Assert.Contains(BankBoxLocks.Refusal(plan.BankStartBox), result.Summary);
+        Assert.Empty(world.Access.Writes);
+        Assert.Equal(before, world.Bank.GetAll());
     }
 
     private sealed class SyncProgress(Action<LivingDexProgress> report) : IProgress<LivingDexProgress>

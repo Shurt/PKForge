@@ -849,12 +849,18 @@ public sealed class HomePage : ContentPage, IPadHandler
             new PadOption(trainerProfiles.UseCurrentTrainerForGeneration
                 ? "Generated Pokémon obey trainer: ON"
                 : "Generated Pokémon obey trainer: OFF", IconPath: "profile"),
+            new PadOption(trainerProfiles.AddRibbonsToGenerated ? "Generated Pokémon get ribbons: ON" : "Generated Pokémon get ribbons: OFF",
+                IconPath: "ribbons", Detail: "An event Pokémon always keeps its own."),
+            new PadOption($"Generated IVs: {TrainerProfileStore.IvLabel(trainerProfiles.GeneratedIvs)}", IconPath: "stats"),
             new PadOption($"Download full sprite pack ({SpritePackDownloader.SizeHint})", IconPath: "download"),
+            new PadOption("Back up PKForge's data…", IconPath: "sdcard", Detail: "The Bank, restore points and settings, in one .zip."),
             new PadOption("Rescan games", IconPath: "refresh"),
             new PadOption("Scan report", IconPath: "report"),
             new PadOption("Share logs", IconPath: "export", Detail: "Crash reports and recent activity, to send us when something goes wrong."),
             new PadOption(SecondScreenMode.UserOff ? "Second screen: OFF" : "Second screen: ON", IconPath: "compact",
                 Detail: "OFF keeps PKForge on one screen, so the other stays free (an emulator, say)."),
+            new PadOption(Services.PokemonHistorySetting.IsOn ? "Pokémon History: ON" : "Pokémon History: OFF", IconPath: "history",
+                Detail: "A Pokémon back from an older game regains what it lost there."),
             new PadOption(Services.HaXMode.IsOn ? "HaX mode: ON" : "HaX mode: OFF", IconPath: "hax"),
             new PadOption(Services.HardcoreMode.IsOn ? "Hardcore mode: ON" : "Hardcore mode: OFF", IconPath: "hardcore"));
         switch (choice)
@@ -864,6 +870,21 @@ public sealed class HomePage : ContentPage, IPadHandler
                 _viewModel.Status = trainerProfiles.UseCurrentTrainerForGeneration
                     ? "Generated Pokémon will be owned by the open save's trainer."
                     : "Generated Pokémon may use Auto-Legality trainer data.";
+                break;
+            case var ribbons when ribbons?.StartsWith("Generated Pokémon get ribbons:", StringComparison.Ordinal) == true:
+                trainerProfiles.SetAddRibbonsToGenerated(!trainerProfiles.AddRibbonsToGenerated);
+                _viewModel.Status = trainerProfiles.AddRibbonsToGenerated
+                    ? "Generated Pokémon get every ribbon they could have earned."
+                    : "Generated Pokémon get only the ribbons they need to be legal.";
+                break;
+            case var ivs when ivs?.StartsWith("Generated IVs:", StringComparison.Ordinal) == true:
+                trainerProfiles.SetGeneratedIvs(trainerProfiles.GeneratedIvs switch
+                {
+                    GeneratedIvMode.Perfect => GeneratedIvMode.Random,
+                    GeneratedIvMode.Random => GeneratedIvMode.LegalMinimum,
+                    _ => GeneratedIvMode.Perfect,
+                });
+                _viewModel.Status = $"Generated IVs: {TrainerProfileStore.IvLabel(trainerProfiles.GeneratedIvs)}.";
                 break;
             case var pack when pack?.StartsWith("Download full sprite pack", StringComparison.Ordinal) == true:
                 await DownloadSpritePackAsync();
@@ -877,6 +898,9 @@ public sealed class HomePage : ContentPage, IPadHandler
                 }
                 // Called directly: the command refuses to start while an older run it owns is still pending.
                 await _viewModel.RescanAsync();
+                break;
+            case "Back up PKForge's data…":
+                await DataBackupMenu.ShowAsync(_hostGrid, text => _viewModel.Status = text, ShowLinkMenuAsync);
                 break;
             case "Share logs":
                 await ShareLogsAsync();
@@ -911,6 +935,9 @@ public sealed class HomePage : ContentPage, IPadHandler
                 }
                 break;
             }
+            case "Pokémon History: ON" or "Pokémon History: OFF":
+                await TogglePokemonHistoryAsync();
+                break;
             case "HaX mode: OFF":
                 var on = await PadMenu.ConfirmAsync(_hostGrid, "Turn on hax mode?",
                     "Pickers will offer every option instead of the legal subset (any ability on any mon). " +
@@ -933,6 +960,24 @@ public sealed class HomePage : ContentPage, IPadHandler
                 _viewModel.Status = "Hardcore mode is OFF.";
                 break;
         }
+    }
+
+    private async Task TogglePokemonHistoryAsync()
+    {
+        if (Services.PokemonHistorySetting.IsOn)
+        {
+            Services.PokemonHistorySetting.Set(false);
+            _viewModel.Status = "Pokémon History is OFF. What it remembered is kept.";
+            return;
+        }
+        var on = await PadMenu.ConfirmAsync(_hostGrid, "Turn on Pokémon History?",
+            "An older game can't hold everything a Pokémon has, like a Hidden Ability or ribbons. " +
+            "With Pokémon History on, the Pokémon gets it all back when it returns, " +
+            "and keeps the levels, moves and EVs it gained.",
+            "Turn on");
+        if (!on) return;
+        Services.PokemonHistorySetting.Set(true);
+        _viewModel.Status = "Pokémon History is ON.";
     }
 
     /// <summary>
@@ -1312,8 +1357,7 @@ public sealed class HomePage : ContentPage, IPadHandler
                 await PadMenu.ShowAsync(_hostGrid, "Save unavailable", "This save is no longer linked on this device.", "Back");
                 return false;
             }
-            if (sessions.Current is { } opened && sessions.CurrentSession is { } live
-                && !live.Serialize().Span.SequenceEqual(opened.Snapshot.OriginalBytes.Span))
+            if (sessions.HasUnwrittenEdits())
             {
                 await PadMenu.ShowAsync(_hostGrid, "Open save has changes",
                     "Finish saving changes in the open save before switching to this copy.", "Back");

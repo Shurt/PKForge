@@ -6,7 +6,7 @@ namespace PKForge.Engine.RadicalRed;
 
 /// <summary>
 /// Radical Red's ROM-truth tables (species and item ids → names, from the v4.1 ROM via
-/// the Rad-Red-4.1-Team-Exporter extraction, cross-checked against the owner's save)
+/// the Rad-Red-4.1-Team-Exporter extraction, cross-checked against a real save)
 /// plus the name bridge into PKHeX's modern national tables.
 ///
 /// Radical Red ids are the CFRU engine's own: species ≤ 411 follow Gen 3's
@@ -155,20 +155,21 @@ internal static class RadicalRedData
         return species is > 0 && _species!.ContainsKey(species);
     }
 
-    /// <summary>Radical Red species id for a species NAME. Form slots duplicate their
-    /// base name; the lowest id of a duplicate wins (the base form).</summary>
+    /// <summary>Radical Red species id for a species NAME, matched blind to case, punctuation
+    /// and gender symbols ("Nidoran-F" is PKHeX's "Nidoran♀", "Farfetch'd" its "Farfetch’d").
+    /// Form slots duplicate their base name; the lowest id of a duplicate wins (the base form).</summary>
     public static int SpeciesIdByName(string name)
     {
         if (name.Length == 0) return 0;
         if (_speciesByName is null)
         {
             LoadSpecies();
-            _speciesByName = new Dictionary<string, int>(_species!.Count, StringComparer.OrdinalIgnoreCase);
+            var byName = new Dictionary<string, int>(_species!.Count, StringComparer.Ordinal);
             foreach (var entry in _species.Keys.Order())
-                if (!_speciesByName.ContainsKey(_species[entry]))
-                    _speciesByName[_species[entry]] = entry;
+                byName.TryAdd(UnboundData.NormalizeName(_species[entry]), entry);
+            _speciesByName = byName;
         }
-        return _speciesByName.TryGetValue(name, out var species) ? species : 0;
+        return _speciesByName.TryGetValue(UnboundData.NormalizeName(name), out var species) ? species : 0;
     }
 
     /// <summary>The national species id behind a Radical Red species id, or 0 when the
@@ -179,11 +180,11 @@ internal static class RadicalRedData
         LoadStrings();
         if (!IsKnownSpecies(species)) return 0;
         var name = SpeciesName(species);
-        if (_nationalByName!.TryGetValue(name, out var national)) return national;
+        if (_nationalByName!.TryGetValue(UnboundData.NormalizeName(name), out var national)) return national;
         while (name.Contains('-'))
         {
             name = name[..name.LastIndexOf('-')];
-            if (_nationalByName.TryGetValue(name, out national)) return national;
+            if (_nationalByName.TryGetValue(UnboundData.NormalizeName(name), out national)) return national;
         }
         return 0;
     }
@@ -241,7 +242,14 @@ internal static class RadicalRedData
     public static int SpeciesFromNational(int national)
     {
         LoadStrings();
-        return national > 0 && national < _speciesList.Length ? SpeciesIdByName(_speciesList[national]) : 0;
+        if (national <= 0 || national >= _speciesList.Length) return 0;
+        return SpeciesIdByName(_speciesList[national]) is > 0 and var species ? species : national switch
+        {
+            // Named by their form alone, so the species' own name finds neither.
+            (int)Species.Aegislash => 789, // "Aegislash-Shield"
+            (int)Species.Terapagos => 1370, // "Terapagos-Terastal", the only one there is
+            _ => 0,
+        };
     }
 
     // ── Held items ──
@@ -249,10 +257,33 @@ internal static class RadicalRedData
     // speaks PKHeX's modern item ids, so held items bridge by name.
     private static CfruIdBridge? _itemBridge;
 
+    /// <summary>Items the ROM shortens, misspells or still calls by an older name, by their modern PKHeX id.</summary>
+    private static readonly Dictionary<int, int> ItemsNamedApart = new()
+    {
+        [18] = 22, // Paralyze Heal
+        [57] = 565, [58] = 566, [59] = 567, [60] = 568, [61] = 569, [62] = 570, [117] = 571, // "... Wing": the Feathers
+        [76] = 58, // X Defense
+        [102] = 849, // "Ice Stone t"
+        [116] = 94, // "Honey weet"
+        [178] = 646, // Whipped Dream
+        [218] = 252, // "Upgrade carf": Up-Grade
+        [225] = 259, // "Leek Stick"
+        [226] = 1109, // Strawberry Sweet
+        [237] = 1582, [238] = 1592, // Galarica Cuff, Galarica Wreath
+        [465] = 211, [469] = 688, // Jaboca Berry, Maranga Berry
+        [485] = 1103, [486] = 1104, // Rusted Sword, Rusted Shield
+        [518] = 915, // Electric Memory
+        [534] = 660, [535] = 678, [536] = 661, [542] = 675, [545] = 672, [552] = 666, // Charizardite X and Y to Houndoominite
+        [598] = 803, [607] = 924, [609] = 835, // Aloraichium Z, "Mimikium Z Z", Pikashunium Z
+        [614] = 1880, // Booster Energy
+        [634] = 1105, [635] = 1106, [636] = 1107, [637] = 1108, // the Fossilized Bird, Fish, Drake and Dino
+        [714] = 650, [715] = 846, [717] = 880, [747] = 1884, // Safety Goggles, Adrenaline Orb, Protective Pads, Punching Glove
+    };
+
     private static CfruIdBridge ItemBridge()
     {
         LoadItems();
-        return _itemBridge ??= new CfruIdBridge(_items!, GameInfo.GetStrings("en").itemlist, []);
+        return _itemBridge ??= new CfruIdBridge(_items!, GameInfo.GetStrings("en").itemlist, ItemsNamedApart);
     }
 
     public static int ItemToNational(int item) => item == 0 ? 0 : ItemBridge().ToNational(item);
@@ -275,10 +306,11 @@ internal static class RadicalRedData
         {
             if (_nationalByName is not null) return;
             var strings = GameInfo.GetStrings("en");
-            var national = new Dictionary<string, int>(strings.specieslist.Length, StringComparer.OrdinalIgnoreCase);
+            // Keyed like SpeciesIdByName, so "Nidoran-F" and "Farfetch'd" find their national twins.
+            var national = new Dictionary<string, int>(strings.specieslist.Length, StringComparer.Ordinal);
             for (var id = 1; id < strings.specieslist.Length; id++)
-                if (strings.specieslist[id].Length > 0 && !national.ContainsKey(strings.specieslist[id]))
-                    national[strings.specieslist[id]] = id;
+                if (strings.specieslist[id].Length > 0)
+                    national.TryAdd(UnboundData.NormalizeName(strings.specieslist[id]), id);
             _speciesList = strings.specieslist;
             _moveList = strings.movelist;
             _abilityList = strings.abilitylist;
@@ -289,29 +321,32 @@ internal static class RadicalRedData
     // ── National-table derived data (base stats, growth, gender, abilities) ──
     // Shared with every CFRU hack: see CfruNationalTraits.
 
+    private static int FormOf(int species) =>
+        RomhackForms.Resolve(NationalIdOf(species), SpeciesName(species)) is ({ } form, var traits) && traits == default ? form : 0;
+
     /// <summary>Base stats in app order: HP, Atk, Def, SpA, SpD, Spe.</summary>
-    public static int[] BaseStats(int species) => CfruNationalTraits.BaseStats(NationalIdOf(species));
+    public static int[] BaseStats(int species) => CfruNationalTraits.BaseStats(NationalIdOf(species), FormOf(species));
 
     /// <summary>Primary + secondary type ids (modern national numbering).</summary>
-    public static int[] TypesOf(int species) => CfruNationalTraits.TypesOf(NationalIdOf(species));
+    public static int[] TypesOf(int species) => CfruNationalTraits.TypesOf(NationalIdOf(species), FormOf(species));
 
     /// <summary>0 male, 1 female, 2 genderless.</summary>
-    public static int GenderOf(uint pid, int species) => CfruNationalTraits.GenderOf(pid, NationalIdOf(species));
+    public static int GenderOf(uint pid, int species) => CfruNationalTraits.GenderOf(pid, NationalIdOf(species), FormOf(species));
 
-    public static int GenderThreshold(int species) => CfruNationalTraits.GenderThreshold(NationalIdOf(species));
+    public static int GenderThreshold(int species) => CfruNationalTraits.GenderThreshold(NationalIdOf(species), FormOf(species));
 
-    public static (int A1, int A2, int Hidden) AbilityIds(int species) => CfruNationalTraits.AbilityIds(NationalIdOf(species));
+    public static (int A1, int A2, int Hidden) AbilityIds(int species) => CfruNationalTraits.AbilityIds(NationalIdOf(species), FormOf(species));
 
-    public static int ActiveAbility(RadicalRedMon mon) => CfruNationalTraits.ActiveAbility(mon, NationalIdOf(mon.Species));
+    public static int ActiveAbility(RadicalRedMon mon) => CfruNationalTraits.ActiveAbility(mon, NationalIdOf(mon.Species), FormOf(mon.Species));
 
     public static uint ExperienceAtLevel(int species, int level) =>
-        CfruNationalTraits.ExperienceAtLevel(NationalIdOf(species), level);
+        CfruNationalTraits.ExperienceAtLevel(NationalIdOf(species), FormOf(species), level);
 
     public static int LevelForExperience(int species, uint experience) =>
-        CfruNationalTraits.LevelForExperience(NationalIdOf(species), experience);
+        CfruNationalTraits.LevelForExperience(NationalIdOf(species), FormOf(species), experience);
 
     /// <summary>Battle stats for a PC mon (party mons carry theirs in the save tail).</summary>
-    public static int[] ComputeStats(RadicalRedMon mon) => CfruNationalTraits.ComputeStats(mon, NationalIdOf(mon.Species));
+    public static int[] ComputeStats(RadicalRedMon mon) => CfruNationalTraits.ComputeStats(mon, NationalIdOf(mon.Species), FormOf(mon.Species));
 
     private static void LoadSpecies()
     {

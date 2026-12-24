@@ -5,7 +5,7 @@ namespace PKForge.Engine.GsChronicles;
 /// <summary>
 /// A Pokémon GS Chronicles save (Ruki Studios, CFRU on FireRed). Ground truth: the
 /// game's engine source, github.com/G0LD/GS-Chronicles-Engine @7517ab2, and a real
-/// device save. The layout is the CFRU one Radical Red uses, verified field by field:
+/// save. The layout is the CFRU one Radical Red uses, verified field by field:
 /// <list type="bullet">
 /// <item>src/save.c gSaveSectionOffsets: the same checksum windows (0xF24, 0xFF0 x3,
 /// 0xD98, 0xFF0 x8, 0x450), the same parasite tails, sectors 30/31 raw; only the
@@ -31,7 +31,7 @@ namespace PKForge.Engine.GsChronicles;
 internal sealed class GsChroniclesEngineSession : CfruEngineSession
 {
     public static readonly CfruGameProfile Profile = new(
-        "GS Chronicles", "GSCHRONICLES", GsChroniclesData.Instance,
+        "GS Chronicles", "GSCHRONICLES", CfruEntity.GsChronicles, GsChroniclesData.Instance,
         [
             new CfruSectorBox(FirstSection: 1, BlockOffset: 0x1F08), // box 23: SaveBlock1, sections 2-3
             new CfruSectorBox(FirstSection: 1, BlockOffset: 0x1F08 + 30 * RadicalRedFormat.PcMonSize), // box 24: section 3

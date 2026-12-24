@@ -106,7 +106,7 @@ public static class LivingDexAutopilot
                 catch (OperationCanceledException) { throw; }
                 catch (Exception error)
                 {
-                    sources.Add(Excluded(save, label, LivingDexExclusion.Unreadable, $"Could not be read: {error.Message}"));
+                    sources.Add(Excluded(save, label, LivingDexExclusion.Unreadable, $"Could not be read. {Domain.ErrorText.Plain(error)}"));
                 }
             }
             if (bank is not null) sources.Add(LivingDexSources.FromBank(bank));
@@ -138,7 +138,11 @@ public static class LivingDexAutopilot
         if (writer.WhyWritesAreRefused(save.DocumentId, session.Snapshot) is { } refusal) return (LivingDexExclusion.ReadOnly, refusal);
         if (!session.SupportsBoxTools) return (LivingDexExclusion.Unsupported, null);
         // The open save may hold edits PKForge has not written: the file is not the truth then.
-        if (save.DocumentId == openId && openBytes is { } live && !live.Span.SequenceEqual(bytes.Span))
+        // The live session is compared with this file written the same way, not with the raw
+        // file: a Game Boy cartridge leaves stale bytes after its lists that a write tidies,
+        // so an untouched Red, Blue or Yellow never equals its own file byte for byte.
+        if (save.DocumentId == openId && openBytes is { } live && !live.Span.SequenceEqual(bytes.Span)
+            && !live.Span.SequenceEqual(session.Serialize().Span))
             return (LivingDexExclusion.UnsavedChanges, null);
         return (LivingDexExclusion.None, null);
     }

@@ -76,15 +76,15 @@ public sealed class MonSummaryView : ContentView
     public MonSummaryView(ISpriteService sprites)
     {
         _sprites = sprites;
-        _stage.PaintSurface += PaintStage;
-        _sprite.PaintSurface += PaintSprite;
+        _stage.PaintSurface += PaintGuard.Wrap("MonSummaryView.PaintStage", PaintStage);
+        _sprite.PaintSurface += PaintGuard.Wrap("MonSummaryView.PaintSprite", PaintSprite);
         _portrait.Children.Add(_stage);
         _portrait.Children.Add(_sprite);
         _portrait.SizeChanged += (_, _) => PlaceSprite();
-        _facts.PaintSurface += PaintFacts;
-        _tabs.PaintSurface += PaintTabs;
+        _facts.PaintSurface += PaintGuard.Wrap("MonSummaryView.PaintFacts", PaintFacts);
+        _tabs.PaintSurface += PaintGuard.Wrap("MonSummaryView.PaintTabs", PaintTabs);
         _tabs.Touch += OnTabTouch;
-        _page.PaintSurface += PaintPage;
+        _page.PaintSurface += PaintGuard.Wrap("MonSummaryView.PaintPage", PaintPage);
         // No ScrollView + SwipeGestureRecognizer any more: the recognizer's Android touch
         // listener consumed the stream, and the InputTransparent canvas inside could not take
         // it back, so nothing ever scrolled by hand. The canvas reads the finger itself.
@@ -602,8 +602,8 @@ public sealed class MonSummaryView : ContentView
 
         var f = s.Fields;
         var trainer = new List<Row> { Fact("OT", s.OriginalTrainer.Length > 0 ? s.OriginalTrainer : "—", f?.OtGender is { } otGender ? GenderWord(otGender) : null) };
-        if (s.TrainerId is { } tid)
-            trainer.Add(Fact("ID No.", s.SecretId is { } sid ? $"{tid:00000}   SID {sid:00000}" : $"{tid:00000}"));
+        if (s is { TrainerId: not null, Met.Ids: var ids })
+            trainer.Add(Fact("ID No.", s.SecretId is null ? ids.TidText : $"{ids.TidText}   SID {ids.SidText}"));
         if (f?.HandlerName is { } handler)
         {
             var about = new[] { f.HandlerGender is { } hg ? GenderWord(hg) : null, f.HandlerLanguage, f.HandlerFriendship is { } hf ? $"friendship {hf}" : null };
@@ -805,7 +805,35 @@ public sealed class MonSummaryView : ContentView
         return height;
     };
 
-    private static float OriginPage(SKCanvas? c, MonSummary s, float w)
+    // Pokémon History records read for this view, by identity: one disk read per Pokémon shown.
+    private readonly Dictionary<string, PokemonHistoryRecord?> _histories = new(StringComparer.Ordinal);
+
+    private PokemonHistoryRecord? HistoryOf(MonSummary s)
+    {
+        if (s.HistoryKey is not { } key) return null;
+        if (!_histories.TryGetValue(key, out var record))
+        {
+            try { record = PokemonHistorySetting.Store.Find([key]); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { record = null; }
+            _histories[key] = record;
+        }
+        return record;
+    }
+
+    /// <summary>The games a Pokémon has travelled between (Pokémon History), newest trip first.</summary>
+    private static List<Row> HistoryRows(PokemonHistoryRecord history)
+    {
+        var rows = history.Trips.OrderByDescending(t => t.At).Take(8).Select(trip =>
+            Fact(trip.At.LocalDateTime.ToString("yyyy-MM-dd"), $"{trip.FromGame} → {trip.ToGame}",
+                trip.Restored ? $"Got its {trip.ToGame} data back" : null)).ToList();
+        if (history.Trips.Count > 8) rows.Add(Text($"And {history.Trips.Count - 8} earlier trip(s).", Pksm.InkSoft));
+        var kept = history.Departures.Select(d => d.Game).Distinct(StringComparer.Ordinal).ToList();
+        if (kept.Count > 0)
+            rows.Add(Text($"Saved copies: {string.Join("  ·  ", kept)}. Each comes back when it returns there.", Pksm.InkSoft));
+        return rows;
+    }
+
+    private float OriginPage(SKCanvas? c, MonSummary s, float w)
     {
         var accent = SummaryChrome.Accent(SummaryPage.Origin);
         var origin = new List<Row>();
@@ -842,8 +870,9 @@ public sealed class MonSummaryView : ContentView
         {
             total > 0 ? Text(string.Join("  ·  ", s.RibbonNames), Pksm.RibbonGold) : Text("No ribbons or marks yet.", Pksm.InkSoft),
         };
-        return Section(c, y, w, "Ribbons & marks", accent, ribbons,
+        y = Section(c, y, w, "Ribbons & marks", accent, ribbons,
             trailing: total > 0 ? $"{s.RibbonCount} ribbon(s) · {s.MarkCount} mark(s)" : null);
+        return HistoryOf(s) is { Trips.Count: > 0 } history ? Section(c, y, w, "History", accent, HistoryRows(history)) : y;
     }
 
     private float LegalityPage(SKCanvas? c, MonSummary s, float w)

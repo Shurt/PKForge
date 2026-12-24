@@ -9,8 +9,11 @@ namespace PKForge.Engine;
 public sealed class SaveEngineSession : ISaveEngineSession
 {
     private readonly SaveFile _save;
+    static SaveEngineSession() => LegalityRules.Apply();
+
     private readonly byte[] _originalBytes;
     private readonly string? _displayName;
+    private readonly byte[]? _ranchRecord;
     private bool _disposed;
 
     public SaveEngineSession(ReadOnlyMemory<byte> bytes, string? displayName = null)
@@ -20,10 +23,40 @@ public sealed class SaveEngineSession : ISaveEngineSession
         // signature block). The baseline every restore point is cut from must stay the
         // pristine file bytes, so the parser gets its own scratch copy.
         if (!SaveParser.TryGetSaveFile(_originalBytes.ToArray(), out var save) || save is null)
-            throw new InvalidDataException("The selected bytes are not a recognized save file.");
+            throw SaveParser.NotReadable(_originalBytes);
         _save = save;
         _displayName = displayName;
         SaveParser.ApplyVersionHint(_save, displayName);
+    }
+
+    /// <summary>
+    /// PKHeX's own save-load step (PKHeX.WinForms: ParseSettings.InitFromSaveFileData): a Game
+    /// Boy cartridge save allows the GB-era events (PCNY eggs, Pokémon Stadium gifts), which the
+    /// 3DS Virtual Console rules used for every later save exclude. The era is process-wide, so
+    /// only the save the player opens sets it, never the other saves a transfer or the Bank
+    /// reads. PKHeX's active-trainer handler checks are not taken on: the era flags are set
+    /// directly rather than through InitFromSaveFileData, which would publish this save as
+    /// the process-wide active trainer, even for an instant. Any legality analysis running
+    /// meanwhile on another thread (a box sweep, a preview) would then judge its Pokémon's
+    /// current handler against this save and report a false "Invalid Current handler".
+    /// </summary>
+    public void MakeActive()
+    {
+        ThrowIfDisposed();
+        // Same rules as PKHeX's ParseSettings.InitFromSaveFileData, minus the active trainer.
+        ParseSettings.AllowEraCartGB = _save switch
+        {
+            SAV1 { IsVirtualConsole: true } => false,
+            SAV2 { IsVirtualConsole: true } => false,
+            { Generation: 1 or 2 } => true,
+            _ => false,
+        };
+        var isVirtual3 = _save is SAV3 { IsVirtualConsole: true };
+        // A Switch-era save can hold FR/LG Switch Virtual Console Pokémon that came through HOME (FRX/LGX).
+        ParseSettings.AllowEraSwitchGBA = isVirtual3 || _save.Generation >= 8;
+        ParseSettings.AllowEraCartGBA = !isVirtual3;
+        // PKHeX.WinForms' load step also reads the Gen 3 e-Reader berry for the Enigma Berry check.
+        if (_save is SAV3 gen3) EReaderBerrySettings.LoadFrom(gen3);
     }
 
     /// <summary>
@@ -32,11 +65,16 @@ public sealed class SaveEngineSession : ISaveEngineSession
     /// be written out (SAV3.WriteSectors throws), and a standalone entity session is never
     /// written back to a save file - only its single mon is exported via ExportSlot.
     /// </summary>
-    internal SaveEngineSession(SaveFile save, string? displayName)
+    /// <summary>The generation a blank session was opened for (the Bank's "create for which era"),
+    /// null for a real save or a blank of one exact game.</summary>
+    internal int? BlankGeneration { get; init; }
+
+    internal SaveEngineSession(SaveFile save, string? displayName, byte[]? ranchRecord = null)
     {
         _save = save;
         _originalBytes = [];
         _displayName = displayName;
+        _ranchRecord = ranchRecord;
     }
 
     /// <summary>Built on demand: every read must reflect writes made through this
@@ -50,14 +88,25 @@ public sealed class SaveEngineSession : ISaveEngineSession
         return GetEntityCore(box, slot);
     }
 
+    /// <summary>Writes one slot for a sibling service (eggs); <paramref name="registerDex"/> marks
+    /// the species seen and caught, as the game does when an egg hatches. Surgical otherwise.</summary>
+    internal void SetEntity(int box, int slot, PKM pk, bool registerDex = false)
+    {
+        ThrowIfDisposed();
+        ValidateCoordinates(box, slot);
+        var settings = registerDex ? ImportReceived : ImportNone;
+        if (box == -1) _save.SetPartySlotAtIndex(pk, slot, settings);
+        else _save.SetBoxSlotAtIndex(pk, box, slot, settings);
+    }
+
     /// <summary>Box -1 addresses the party (0-5, compact like the games).</summary>
     private PKM GetEntityCore(int box, int slot)
         => box == -1 ? _save.GetPartySlotAtIndex(slot) : _save.GetBoxSlotAtIndex(box, slot);
 
-    private void SetEntityCore(int box, int slot, PKM pk)
+    private void SetEntityCore(int box, int slot, PKM pk, EntityImportSettings? settings = null)
     {
-        if (box == -1) _save.SetPartySlotAtIndex(pk, slot, ImportNone);
-        else _save.SetBoxSlotAtIndex(pk, box, slot, ImportNone);
+        if (box == -1) _save.SetPartySlotAtIndex(pk, slot, settings ?? ImportNone);
+        else _save.SetBoxSlotAtIndex(pk, box, slot, settings ?? ImportNone);
     }
 
     /// <summary>PKHeX's slot setters are import pipelines in disguise: with their
@@ -107,7 +156,8 @@ public sealed class SaveEngineSession : ISaveEngineSession
             ComputeStats(entity),
             entity.Stat_HPCurrent,
             (int)entity.Status_Condition,
-            EntitySprite.Traits(entity));
+            EntitySprite.Traits(entity),
+            StatusFormat: entity.Format);
     }
 
     /// <summary>The mon's final battle stats (HP/Atk/Def/SpA/SpD/Spe) at its current level.</summary>
@@ -139,18 +189,32 @@ public sealed class SaveEngineSession : ISaveEngineSession
         var entity = GetEntityCore(box, slot);
         if (entity.Species == 0)
             throw new InvalidOperationException("Cannot edit an empty slot.");
+        // Names are checked against the game's charset before any field is written: a name the
+        // save cannot hold is mapped (half/full width) or refused, never silently dropped.
+        if (edit.Nickname is { Length: > 0 } typedNickname && !string.Equals(entity.Nickname, typedNickname, StringComparison.Ordinal))
+            edit = edit with { Nickname = NameCharset.FitNickname(entity, typedNickname) };
+        if (edit.OriginalTrainer is { Length: > 0 } typedOt && !string.Equals(entity.OriginalTrainerName, typedOt, StringComparison.Ordinal))
+            edit = edit with { OriginalTrainer = NameCharset.FitTrainerName(entity, typedOt) };
 
         var changed = false;
+        var speciesChanged = false;
         if (edit.Species is { } species && entity.Species != species)
         {
+            // A Pokémon without a nickname takes the new species' name, as it does when it
+            // evolves; the editor's echo of the old name is not a nickname being typed.
+            var defaultName = !entity.IsNicknamed ? entity.Nickname : null;
             entity.Species = (ushort)species;
             entity.Form = 0;
-            changed = true;
+            if (defaultName is not null && (edit.Nickname is null || string.Equals(edit.Nickname, defaultName, StringComparison.Ordinal)))
+            {
+                entity.ClearNickname();
+                edit = edit with { Nickname = null };
+            }
+            changed = speciesChanged = true;
         }
         if (edit.Nickname is { } nickname && !string.Equals(entity.Nickname, nickname, StringComparison.Ordinal))
         {
-            entity.Nickname = nickname;
-            entity.IsNicknamed = true;
+            entity.SetNickname(nickname);
             changed = true;
         }
         if (edit.Level is { } level && entity.CurrentLevel != Math.Clamp(level, 1, 100))
@@ -172,7 +236,11 @@ public sealed class SaveEngineSession : ISaveEngineSession
                 changed = true;
             }
         }
-        if (edit.Ability is { } ability && entity.Ability != ability)
+        // The id alone matching is not enough from Gen 5 on: a mon saved by an older build
+        // (or another tool) can hold the hidden ability id over a regular slot, and choosing
+        // that ability again must repair the slot instead of being skipped (issue #72).
+        if (edit.Ability is { } ability && (entity.Ability != ability
+            || (entity is not (G3PKM or G4PKM) && AbilitySlotSync.IsStale(entity, _save.Personal.GetFormEntry(entity.Species, entity.Form), ability))))
         {
             // Gen 3 stores the ability slot in the IV word (the Ability cache getter
             // is read-only) and Gen 4 derives it from the PID: both need their own
@@ -210,7 +278,7 @@ public sealed class SaveEngineSession : ISaveEngineSession
             }
             else
             {
-                entity.Ability = ability;
+                AbilitySlotSync.Apply(entity, _save.Personal.GetFormEntry(entity.Species, entity.Form), ability);
                 changed = true;
             }
         }
@@ -219,10 +287,12 @@ public sealed class SaveEngineSession : ISaveEngineSession
             entity.HeldItem = item;
             changed = true;
         }
-        if (edit.Move1 is { } m1 && entity.Move1 != m1) { entity.Move1 = (ushort)m1; changed = true; }
-        if (edit.Move2 is { } m2 && entity.Move2 != m2) { entity.Move2 = (ushort)m2; changed = true; }
-        if (edit.Move3 is { } m3 && entity.Move3 != m3) { entity.Move3 = (ushort)m3; changed = true; }
-        if (edit.Move4 is { } m4 && entity.Move4 != m4) { entity.Move4 = (ushort)m4; changed = true; }
+        // A move past the game's own table (a Generation 8 move on a FireRed Pokémon) would be
+        // written as an id the game cannot read: it is left out, as the romhack sessions do.
+        if (edit.Move1 is { } m1 && entity.Move1 != m1 && StoresMove(m1)) { SetMoveFresh(entity, 0, m1); changed = true; }
+        if (edit.Move2 is { } m2 && entity.Move2 != m2 && StoresMove(m2)) { SetMoveFresh(entity, 1, m2); changed = true; }
+        if (edit.Move3 is { } m3 && entity.Move3 != m3 && StoresMove(m3)) { SetMoveFresh(entity, 2, m3); changed = true; }
+        if (edit.Move4 is { } m4 && entity.Move4 != m4 && StoresMove(m4)) { SetMoveFresh(entity, 3, m4); changed = true; }
         if (edit.IVs is { Count: 6 } ivs)
         {
             var values = ClampAll(ivs.ToArray(), TrainingCapsOf(entity).IvMax);
@@ -253,7 +323,7 @@ public sealed class SaveEngineSession : ISaveEngineSession
         }
         if (edit.OriginalTrainer is { } ot && !string.Equals(entity.OriginalTrainerName, ot, StringComparison.Ordinal))
         {
-            entity.OriginalTrainerName = ot;
+            SetOriginalTrainerName(entity, ot, _save);
             changed = true;
         }
         if (edit.Gender is { } gender && entity.Gender != Math.Clamp(gender, 0, 2))
@@ -280,8 +350,39 @@ public sealed class SaveEngineSession : ISaveEngineSession
         if (!changed)
             return;
 
+        FollowStatInputs(entity, box);
         entity.RefreshChecksum();
-        SetEntityCore(box, slot, entity);
+        // A new species is registered in the Pokédex, as PKHeX does when a Pokémon is set
+        // into a save (SetUpdateDex) and as the game does for what the player obtains.
+        SetEntityCore(box, slot, entity, speciesChanged ? NewcomerImport.For(_save, entity) : ImportNone);
+    }
+
+    /// <summary>Whether the record at <paramref name="box"/> carries the battle stats the game
+    /// shows: the party, and every box slot of the formats whose boxes hold party records
+    /// (BDSP, Sword/Shield, Let's Go, Legends Z-A), where the summary reads them as stored.</summary>
+    internal bool CarriesStats(int box) => box == -1 || _save.SIZE_BOXSLOT >= _save.SIZE_PARTY;
+
+    /// <summary>
+    /// After an edit, the stored stats follow what they are computed from (species, form,
+    /// level, nature, IVs, EVs) on a record that carries them; otherwise the game keeps showing
+    /// and battling with the old stats (BDSP: "the IVs do not apply"). Like a level-up in the
+    /// games, the HP gained is added to the current HP, damage stays taken, a fainted Pokémon
+    /// stays fainted, and the status condition is kept. Stats that already agree are untouched;
+    /// stale ones left by an older build are repaired by the next edit, as PKHeX's editor does.
+    /// </summary>
+    internal void FollowStatInputs(PKM entity, int box)
+    {
+        if (!CarriesStats(box)) return;
+        var stats = ComputeStats(entity);
+        int[] stored = [entity.Stat_HPMax, entity.Stat_ATK, entity.Stat_DEF, entity.Stat_SPA, entity.Stat_SPD, entity.Stat_SPE];
+        if (stats.SequenceEqual(stored) && entity.Stat_Level == entity.CurrentLevel) return;
+        var oldMax = entity.Stat_HPMax;
+        var oldHp = entity.Stat_HPCurrent;
+        var status = entity.Status_Condition;
+        entity.ResetPartyStats();
+        if (oldMax != 0)
+            entity.Stat_HPCurrent = oldHp == 0 ? 0 : Math.Clamp(oldHp + (entity.Stat_HPMax - oldMax), 1, entity.Stat_HPMax);
+        entity.Status_Condition = status;
     }
 
     // ── Awards: Pokérus, ribbons, and marks ──
@@ -359,13 +460,15 @@ public sealed class SaveEngineSession : ISaveEngineSession
             throw new InvalidOperationException("Cannot inspect an empty slot.");
 
         var strings = GameInfo.Strings.Ribbons;
+        var type = entity.GetType();
         return RibbonInfo.GetRibbonInfo(entity)
             .Select(r => new RibbonEntry(
                 r.Name,
                 strings.GetNameSafe(r.Name, out var name) ? name : HumanizeRibbonName(r.Name),
                 r.Type == RibbonValueType.Boolean ? (r.HasRibbon ? 1 : 0) : r.RibbonCount,
                 r.Type == RibbonValueType.Boolean ? 1 : r.MaxCount,
-                r.Name.StartsWith("RibbonMark", StringComparison.Ordinal)))
+                r.Name.StartsWith("RibbonMark", StringComparison.Ordinal),
+                !IsWritableRibbon(type, r.Name)))
             .OrderBy(r => r.IsMark)
             .ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase)
             .ToList();
@@ -384,6 +487,10 @@ public sealed class SaveEngineSession : ISaveEngineSession
 
         var ribbon = RibbonInfo.GetRibbonInfo(entity).SingleOrDefault(r => r.Name == id)
             ?? throw new ArgumentException($"Ribbon '{id}' is not stored by this Pokémon format.", nameof(id));
+        // Gen 3's memory ribbon counts are totals of its contest and battle ribbons, not
+        // stored values: refused before anything is touched (GetRibbons marks them read-only).
+        if (!IsWritableRibbon(entity.GetType(), id))
+            throw new InvalidOperationException($"{GetRibbonName(id)} is worked out from other ribbons in this game; change those instead.");
         var max = ribbon.Type == RibbonValueType.Boolean ? 1 : ribbon.MaxCount;
         value = Math.Clamp(value, 0, max);
         if (!ReflectUtil.SetValue(entity, id, ribbon.Type == RibbonValueType.Boolean ? value != 0 : (byte)value))
@@ -441,7 +548,48 @@ public sealed class SaveEngineSession : ISaveEngineSession
         return changed;
     }
 
+    [UnconditionalSuppressMessage("Trimming", "IL2026",
+        Justification = "PKHeX.Core is preserve=all in the Android linker descriptor; ribbon properties are retained.")]
+    public int RemoveAllRibbons(int box, int slot)
+    {
+        ThrowIfDisposed();
+        ValidateCoordinates(box, slot);
+        var entity = GetEntityCore(box, slot);
+        if (entity.Species == 0)
+            throw new InvalidOperationException("Cannot edit an empty slot.");
+
+        var before = RibbonValues(entity);
+        StripRibbons(entity);
+        var after = RibbonValues(entity);
+        var changed = after.Count(pair => before.TryGetValue(pair.Key, out var prior) && prior != pair.Value);
+        if (changed > 0)
+            StoreEntity(box, slot, entity);
+        return changed;
+    }
+
+    /// <summary>Every ribbon and mark off, then back on only those the encounter requires
+    /// (PKHeX's own RemoveAllValidRibbons). Only real ribbon properties are written, never
+    /// the derived Gen 3 totals; a title whose ribbon is gone is cleared.</summary>
+    internal static void StripRibbons(PKM entity)
+    {
+        RibbonApplicator.RemoveAllValidRibbons(entity);
+        if (entity is IRibbonSetAffixed affixed and IRibbonIndex owned
+            && affixed.AffixedRibbon is >= 0 and <= AffixedRibbon.Max && !owned.GetRibbon(affixed.AffixedRibbon))
+            affixed.AffixedRibbon = AffixedRibbon.None;
+        entity.RefreshChecksum();
+    }
+
+    [UnconditionalSuppressMessage("Trimming", "IL2075",
+        Justification = "PKHeX.Core is preserve=all in the Android linker descriptor; ribbon properties are retained.")]
+    private static bool IsWritableRibbon(Type type, string id) =>
+        type.GetProperties().Any(p => p.Name == id && p.SetMethod is { IsPublic: true });
+
+    private static string GetRibbonName(string id) =>
+        GameInfo.Strings.Ribbons.GetNameSafe(id, out var name) ? name : HumanizeRibbonName(id);
+
+    // Stored ribbons only: Gen 3's derived memory totals would count every change twice.
     private static Dictionary<string, int> RibbonValues(PKM entity) => RibbonInfo.GetRibbonInfo(entity)
+        .Where(r => IsWritableRibbon(entity.GetType(), r.Name))
         .ToDictionary(
             r => r.Name,
             r => r.Type == RibbonValueType.Boolean ? (r.HasRibbon ? 1 : 0) : r.RibbonCount);
@@ -496,7 +644,7 @@ public sealed class SaveEngineSession : ISaveEngineSession
         return strings.GetNameSafe(id, out var name) ? name : HumanizeRibbonName(id);
     }
 
-    private static string HumanizeRibbonName(string id)
+    internal static string HumanizeRibbonName(string id)
     {
         var text = id.StartsWith("Ribbon", StringComparison.Ordinal) ? id[6..] : id;
         return System.Text.RegularExpressions.Regex.Replace(text, "([a-z0-9])([A-Z])", "$1 $2");
@@ -557,15 +705,20 @@ public sealed class SaveEngineSession : ISaveEngineSession
 
         if (fromBox == -1 && toBox == -1)
         {
-            // Reorder inside the party: remove at the source, insert at the target
-            // (occupied target = swap feel, empty target = move there). Works for any
-            // target index 0-5, no out-of-range possible on a compacted party.
+            // Reorder inside the party as the games do: onto a Pokémon, the two swap; onto an
+            // empty slot, the Pokémon moves to the end, so the party stays packed.
             var party = _save.PartyData.ToList();
             if ((uint)fromSlot >= party.Count) return;
-            var moving = party[fromSlot];
-            party.RemoveAt(fromSlot);
-            toSlot = Math.Min(toSlot, party.Count);
-            party.Insert(toSlot, moving);
+            if (toSlot < party.Count)
+            {
+                (party[fromSlot], party[toSlot]) = (party[toSlot], party[fromSlot]);
+            }
+            else
+            {
+                var moving = party[fromSlot];
+                party.RemoveAt(fromSlot);
+                party.Add(moving);
+            }
             WriteParty(party);
             return;
         }
@@ -641,43 +794,42 @@ public sealed class SaveEngineSession : ISaveEngineSession
     public IReadOnlyList<string> GameNames =>
         [.. EncounterDatabase.ConcreteVersions(_save.Version).Select(GameInfo.GetVersionName)];
 
+    /// <summary>The bundled living dex file made for this save's exact game family, or null
+    /// when none is shipped. Chosen by entity context, not generation: Sword/Shield, Brilliant
+    /// Diamond/Shining Pearl and Legends: Arceus are all generation 8 but store different
+    /// Pokémon formats (PK8, PB8, PA8), and so do Let's Go (PB7) and Z-A (PA9).</summary>
+    public string? LivingDexBundle => LivingDexBundles.FileFor(_save.Context);
+
     public int PlaceLivingDex(byte[] compressedBundle)
     {
         ThrowIfDisposed();
-        using var input = new MemoryStream(compressedBundle);
-        using var inflate = new System.IO.Compression.GZipStream(input, System.IO.Compression.CompressionMode.Decompress);
-        using var raw = new MemoryStream();
-        inflate.CopyTo(raw);
-        raw.Position = 0;
-        using var reader = new BinaryReader(raw);
+        // Everything is parsed and checked before the first write: a bundle made for another
+        // game is refused whole, never half-applied and never written as a foreign format.
+        var mons = LivingDexBundles.Read(compressedBundle, _save.Context, _save.PKMType);
         var capacity = _save.BoxCount * _save.BoxSlotCount;
         var placed = 0;
-        var bundleGeneration = reader.ReadInt32(); // header: generation, then count
-        if (bundleGeneration != _save.Generation)
-            return 0; // wrong bundle for this game: refuse, write nothing
-        var count = reader.ReadInt32();
-        for (var i = 0; i < count; i++)
+        foreach (var mon in mons)
         {
-            var species = reader.ReadUInt16();
-            var length = reader.ReadInt32();
-            var data = reader.ReadBytes(length);
             if (placed >= capacity) break;
-            var mon = EntityFormat.GetFromBytes(data, _save.Context);
-            if (mon is null || mon.Species == 0 || mon.Species != species) continue;
             _save.SetBoxSlotAtIndex(mon, placed / _save.BoxSlotCount, placed % _save.BoxSlotCount, ImportNone);
             placed++;
         }
         return placed;
     }
 
-    public int SortBoxes(SortCriteria criteria, IReadOnlyList<int>? boxes = null, bool reverse = false)
+    public IReadOnlyList<(int Box, int Slot)> PreviewSortOrder(SortCriteria criteria, IReadOnlyList<int>? boxes = null, bool reverse = false)
     {
         ThrowIfDisposed();
+        return [.. SortedSources(criteria, boxes, reverse, detach: false).Mons.Select(m => (m.Box, m.Slot))];
+    }
+
+    // The order a sort writes, read once from the target boxes in stable storage order. The
+    // preview and the write share it, so what the Sort screen shows is what lands.
+    private (List<int> Boxes, List<(PKM Mon, int Box, int Slot)> Mons) SortedSources(SortCriteria criteria, IReadOnlyList<int>? boxes, bool reverse, bool detach)
+    {
         var targetBoxes = boxes ?? Enumerable.Range(0, _save.BoxCount).ToList();
         var slotsPerBox = _save.BoxSlotCount;
-
-        // Read every mon from the target boxes once, in stable storage order.
-        var mons = new List<PKM>(targetBoxes.Count * slotsPerBox);
+        var mons = new List<(PKM Mon, int Box, int Slot)>(targetBoxes.Count * slotsPerBox);
         var orderedBoxes = targetBoxes.Where(b => (uint)b < (uint)_save.BoxCount).OrderBy(b => b).ToList();
         foreach (var box in orderedBoxes)
             for (var slot = 0; slot < slotsPerBox; slot++)
@@ -686,25 +838,37 @@ public sealed class SaveEngineSession : ISaveEngineSession
                 // PKHeX entities can be backed by the save's mutable storage. Sorting
                 // rewrites that same storage, so every source must be detached before
                 // the first destination write or later entries can turn into garbage.
-                if (mon.Species != 0) mons.Add(mon.Clone());
+                if (mon.Species != 0) mons.Add((detach ? mon.Clone() : mon, box, slot));
             }
 
-        int TypeRank(PKM mon) => mon.PersonalInfo.Type1; // dex type order runs types 0..17
-        int MetAge(PKM mon) => mon.MetDate?.DayNumber is { } day ? int.MaxValue - Math.Min(day, int.MaxValue - 1) : int.MaxValue;
+        int TypeRank(PKM mon) => PersonalTypes.First(mon.PersonalInfo); // dex type order runs types 0..17
+        // The day it was met, oldest first; a Pokémon without a date goes last.
+        int MetDay(PKM mon) => mon.MetDate?.DayNumber ?? int.MaxValue;
 
         mons = criteria switch
         {
-            SortCriteria.DexNumber => mons.OrderBy(m => m.Species).ThenBy(m => m.Form).ThenBy(m => m.TID16).ToList(),
-            SortCriteria.Alphabetical => mons.OrderBy(m => GameInfo.Strings.specieslist[m.Species], StringComparer.OrdinalIgnoreCase)
-                .ThenBy(m => m.Species).ToList(),
-            SortCriteria.LevelDesc => mons.OrderByDescending(m => m.CurrentLevel).ThenBy(m => m.Species).ToList(),
-            SortCriteria.IvTotalDesc => mons.OrderByDescending(m => m.IVTotal).ThenBy(m => m.Species).ToList(),
-            SortCriteria.Type => mons.OrderBy(TypeRank).ThenBy(m => m.Species).ThenBy(m => m.Form).ToList(),
-            SortCriteria.AgeOldest => mons.OrderBy(MetAge).ThenBy(m => m.Species).ToList(),
-            SortCriteria.ShinyFirst => mons.OrderByDescending(m => m.IsShiny ? 1 : 0).ThenBy(m => m.Species).ThenBy(m => m.Form).ToList(),
+            SortCriteria.DexNumber => mons.OrderBy(m => m.Mon.Species).ThenBy(m => m.Mon.Form).ThenBy(m => m.Mon.TID16).ToList(),
+            SortCriteria.Alphabetical => mons.OrderBy(m => GameInfo.Strings.specieslist[m.Mon.Species], StringComparer.OrdinalIgnoreCase)
+                .ThenBy(m => m.Mon.Species).ToList(),
+            SortCriteria.LevelDesc => mons.OrderByDescending(m => m.Mon.CurrentLevel).ThenBy(m => m.Mon.Species).ToList(),
+            SortCriteria.IvTotalDesc => mons.OrderByDescending(m => m.Mon.IVTotal).ThenBy(m => m.Mon.Species).ToList(),
+            SortCriteria.Type => mons.OrderBy(m => TypeRank(m.Mon)).ThenBy(m => m.Mon.Species).ThenBy(m => m.Mon.Form).ToList(),
+            SortCriteria.AgeOldest => mons.OrderBy(m => MetDay(m.Mon)).ThenBy(m => m.Mon.Species).ToList(),
+            SortCriteria.ShinyFirst => mons.OrderByDescending(m => m.Mon.IsShiny ? 1 : 0).ThenBy(m => m.Mon.Species).ThenBy(m => m.Mon.Form).ToList(),
+            SortCriteria.OriginalTrainer => mons.OrderBy(m => m.Mon.OriginalTrainerName, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(m => m.Mon.TID16).ThenBy(m => m.Mon.Species).ThenBy(m => m.Mon.Form).ToList(),
             _ => mons,
         };
         if (reverse) mons.Reverse();
+        return (orderedBoxes, mons);
+    }
+
+    public int SortBoxes(SortCriteria criteria, IReadOnlyList<int>? boxes = null, bool reverse = false)
+    {
+        ThrowIfDisposed();
+        var slotsPerBox = _save.BoxSlotCount;
+        var (orderedBoxes, sources) = SortedSources(criteria, boxes, reverse, detach: true);
+        var mons = sources.Select(m => m.Mon).ToList();
 
         // Compact: write back into the target boxes front-first, then blank the tails.
         var placed = 0;
@@ -766,6 +930,8 @@ public sealed class SaveEngineSession : ISaveEngineSession
         // decrypted copy, so every touched mon must be written back (re-encrypted)
         // or the batch edit lands raw plaintext into the save's storage bytes.
         if (!ApplyInstructions(entity, instructions)) return false;
+        FollowStatInputs(entity, box);
+        entity.RefreshChecksum();
         SetEntityCore(box, slot, entity);
         return true;
     }
@@ -877,12 +1043,11 @@ public sealed class SaveEngineSession : ISaveEngineSession
                     break;
                 }
                 case "nickname":
-                    entity.Nickname = value;
-                    entity.IsNicknamed = value.Length > 0;
+                    entity.SetNickname(value.Length == 0 ? value : NameCharset.FitNickname(entity, value));
                     changed = true;
                     break;
                 case "ot" or "trainer":
-                    entity.OriginalTrainerName = value;
+                    SetOriginalTrainerName(entity, value.Length == 0 ? value : NameCharset.FitTrainerName(entity, value));
                     changed = true;
                     break;
             }
@@ -978,6 +1143,15 @@ public sealed class SaveEngineSession : ISaveEngineSession
     {
         ThrowIfDisposed();
         var entity = GetEntityCore(box, slot);
+        if (_ranchRecord is not null && box == 0 && slot == 0)
+        {
+            // The Bank edits a PK4 view; keep the original Ranch-only ownership tail
+            // instead of silently replacing the native entry with that portable view.
+            var native = new RK4(_ranchRecord.ToArray());
+            entity.WriteDecryptedDataStored(native.Data[..entity.SIZE_STORED]);
+            native.RefreshChecksum();
+            entity = native;
+        }
         var data = new byte[entity.SIZE_PARTY];
         entity.WriteDecryptedDataParty(data);
         var safeName = string.Concat(entity.FileName.Select(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_' or ' ' ? c : '_'));
@@ -1206,6 +1380,12 @@ public sealed class SaveEngineSession : ISaveEngineSession
         SetDexFlagsCore(id, seen, caught);
     }
 
+    public bool IsDexSpecies(int species)
+    {
+        ThrowIfDisposed();
+        return species >= 1 && species <= _save.MaxSpeciesID && _save.Personal.IsSpeciesInGame((ushort)species);
+    }
+
     /// <summary>Dex setters only exist on SaveFile for Gen 1/2/3/6 — every other
     /// generation writes its Zukan block directly or the edit silently no-ops.</summary>
     private void SetDexFlagsCore(ushort species, bool seen, bool caught)
@@ -1213,7 +1393,7 @@ public sealed class SaveEngineSession : ISaveEngineSession
         switch (_save)
         {
             case SAV8BSLuminescent lumi:
-                lumi.LumiZukan.SetEntry(species, seen, caught);
+                lumi.SetDexEntry(species, seen, caught); // 2.x packed national dex, or 1.x's BDSP dex
                 return;
             case SAV5 { Zukan: { } z5 }:
                 if (seen)
@@ -1230,6 +1410,29 @@ public sealed class SaveEngineSession : ISaveEngineSession
             case SAV7 { Zukan: { } z7 }:
                 z7.SetSeen(species, seen);
                 z7.SetCaught(species, caught);
+                return;
+            // Let's Go is not a SAV7 (both derive from SAV_BEEF), but its Zukan7b is a Zukan7.
+            case SAV7b { Zukan: { } z7b }:
+                z7b.SetSeen(species, seen);
+                z7b.SetCaught(species, caught);
+                return;
+            case SAV8LA la:
+                SetDexFlagsLegendsArceus(la, species, seen, caught);
+                return;
+            case SAV9ZA { Zukan: { } z9a }:
+                // Like Zukan9a.CompleteDex: species the game lacks have no entry to set.
+                if (!_save.Personal.IsSpeciesInGame(species)) return;
+                if (!seen)
+                {
+                    z9a.ClearDexEntryAll(species);
+                }
+                else
+                {
+                    // Zukan9a only sets seen and caught together; a seen-only entry drops the
+                    // caught forms (and the language/display data that goes with them) after.
+                    z9a.SetDexEntryAll(species);
+                    if (!caught) z9a.GetEntry(species).ClearCaught();
+                }
                 return;
             case SAV4 { Dex: { } z4 }:
                 z4.SetSeen(species, seen);
@@ -1257,8 +1460,10 @@ public sealed class SaveEngineSession : ISaveEngineSession
                 }
                 else if (z9.GetRevision() == (int)DexBlockMode9.Kitakami)
                 {
-                    // 2.0+ saves only expose the combined entry API.
+                    // 2.0+ saves only expose the combined entry API, which also marks the
+                    // species caught; drop the obtained forms again for a seen-only entry.
                     z9.SetDexEntryAll(species);
+                    z9.DexKitakami.Get(species).ClearCaught();
                 }
                 else
                 {
@@ -1272,6 +1477,38 @@ public sealed class SaveEngineSession : ISaveEngineSession
                 _save.SetSeen(species, seen);
                 _save.SetCaught(species, caught);
                 return;
+        }
+    }
+
+    /// <summary>Legends: Arceus reads "seen" from the research entry's updated flag and
+    /// "caught" from any form's obtain flags. The updated flag has no public clear (PKHeX's
+    /// own editor can't unset it either), so an entry once seen stays seen.</summary>
+    private static void SetDexFlagsLegendsArceus(SAV8LA save, ushort species, bool seen, bool caught)
+    {
+        var dex = save.PokedexSave;
+        // Species outside the Hisui dex have no statistics entries; touching their research
+        // entry would only leave a "seen" mark the game never shows.
+        if (!PersonalTable.LA.IsSpeciesInGame(species)) return;
+        if (seen || caught) dex.SetPokeHasBeenUpdated(species);
+
+        if (!caught)
+        {
+            var count = PersonalTable.LA[species].FormCount;
+            for (byte form = 0; form < count; form++)
+                if (dex.HasAnyPokeObtainFlags(species, form)) dex.SetPokeObtainFlags(species, form, 0);
+            return;
+        }
+        if (save.GetCaught(species)) return;
+
+        // One obtain bit on the first form Hisui has (Growlithe's is form 1): plain
+        // (non-shiny, non-alpha), first gender the species has (bit 0 male/genderless, bit 1 female).
+        var forms = PersonalTable.LA[species].FormCount;
+        for (byte form = 0; form < forms; form++)
+        {
+            var info = PersonalTable.LA[species, form];
+            if (!info.IsPresentInGame) continue;
+            dex.SetPokeObtainFlags(species, form, info.OnlyFemale ? (byte)2 : (byte)1);
+            return;
         }
     }
 
@@ -1294,7 +1531,7 @@ public sealed class SaveEngineSession : ISaveEngineSession
                 .OrderBy(c => c.Mon.MetDate?.DayNumber ?? int.MaxValue)
                 .ThenBy(c => c.Box).ThenBy(c => c.Slot).ToList();
             var first = ordered[0].Mon;
-            var route = GameInfo.GetLocationName(false, first.MetLocation, first.Format, first.Generation, first.Version)
+            var route = LocationNames.Of(first, first.MetLocation, false)
                 ?? $"#{first.MetLocation}";
             for (var i = 0; i < ordered.Count; i++)
             {
@@ -1417,19 +1654,33 @@ public sealed class SaveEngineSession : ISaveEngineSession
         refusal = null;
         // Same-size formats (PK6/PK7, PK8/PB8, PK9/PA9) are ambiguous from bytes alone. A
         // recorded format is authoritative; without one, prefer the target save's context.
-        var imported = EntityBytes.Parse(fileBytes, format, _save.Context);
+        // A ROM hack's record is read for this very save.
+        RadicalRed.CfruTraveler.Reading? traveler = null;
+        if (HackEntity.Recognize(format, fileBytes) is { } hackFormat)
+            traveler = HackEntity.For(fileBytes, hackFormat, _save, out refusal);
+        var imported = traveler is not null ? traveler.Entity : refusal is null ? EntityBytes.Parse(fileBytes, format, _save.Context) : null;
         if (imported is null || imported.Species == 0)
         {
-            refusal = "This is not a readable Pokémon file.";
+            refusal ??= "This is not a readable Pokémon file.";
             return null;
         }
-        var conversion = CrossFormatConverter.Convert(imported, _save, out refusal);
+        var conversion = CrossFormatConverter.Convert(imported, _save, out refusal, traveler?.Hack);
         if (conversion is null) return null;
+        // Whatever the route, a slot never takes another species, or none, for the one that was sent.
+        if (conversion.Entity.Species != imported.Species)
+        {
+            refusal = "PKForge can't convert this Pokémon for this game.";
+            return null;
+        }
         if (conversion.Backwards && !allowBackwards)
         {
             refusal = "Only the transfer flow can take a Pokémon back to an older game, because it shows what the downgrade changes.";
             return null;
         }
+        HistoryTripPlan? trip = null;
+        // What a hack's record was read into is no copy it ever was: history has nothing to keep of it.
+        if (traveler?.Hack is null && HistorySource?.Invoke() is { } history)
+            (conversion, trip) = PokemonHistoryService.Apply(history, imported, conversion, _save);
         if (box == -1)
         {
             if (_save.PartyCount >= 6)
@@ -1438,22 +1689,71 @@ public sealed class SaveEngineSession : ISaveEngineSession
                 return null;
             }
             InsertParty(conversion.Entity, ImportReceived);
+            QueueHistory(trip, conversion.Entity);
             return conversion;
         }
         // Received, so the save's dex registers it the way the game would.
         _save.SetBoxSlotAtIndex(conversion.Entity, box, slot, ImportReceived);
+        QueueHistory(trip, conversion.Entity);
         return conversion;
+    }
+
+    /// <summary>
+    /// Pokémon History for this session: the store while the player has it on, else null (the
+    /// default: transfers behave exactly as without it). Imports read it to restore a Pokémon
+    /// coming back to a format it has been in; what they moved is remembered only by
+    /// <see cref="CommitHistory"/>, which the write paths call once the save is written, so a dry
+    /// run (a transfer preview, the hex editor, a refused write) never leaves a trace.
+    /// </summary>
+    public Func<IPokemonHistoryStore?>? HistorySource { get; set; }
+
+    private readonly List<(HistoryTripPlan Trip, PKM Landed)> _pendingHistory = [];
+
+    /// <summary>Holds a transfer for the history until the save that took it is written.</summary>
+    internal void QueueHistory(HistoryTripPlan? trip, PKM landed)
+    {
+        if (trip is not null) _pendingHistory.Add((trip, landed.Clone()));
+    }
+
+    /// <summary>The transfers waiting for this save's write, for tests and diagnostics.</summary>
+    internal int PendingHistoryCount => _pendingHistory.Count;
+
+    public void CommitHistory() => HoldHistory()();
+
+    public Action HoldHistory()
+    {
+        var held = _pendingHistory.ToArray();
+        _pendingHistory.Clear();
+        return () =>
+        {
+            if (held.Length == 0 || HistorySource?.Invoke() is not { } store) return;
+            var now = DateTimeOffset.Now;
+            foreach (var (trip, landed) in held)
+            {
+                try { PokemonHistoryService.Commit(store, trip, landed, now); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    // History is a keepsake: a full disk never stops the save itself from being written.
+                }
+            }
+        };
     }
 
     public TrainerInfo GetTrainer()
     {
         ThrowIfDisposed();
-        return new TrainerInfo(_save.OT, _save.TID16, _save.SID16, ReadMoneySafe(), _save.Gender);
+        return new TrainerInfo(_save.OT, _save.TID16, _save.SID16, ReadMoneySafe(), _save.Gender,
+            _save.TrainerIDDisplayFormat == TrainerIDFormat.SixDigit);
     }
 
     public void SetTrainer(TrainerInfo trainer)
     {
         ThrowIfDisposed();
+        // Checked before anything is written, so a refused name leaves the save untouched.
+        if (!string.Equals(_save.OT, trainer.Name, StringComparison.Ordinal) && trainer.Name.Length > 0)
+            trainer = trainer with { Name = NameCharset.FitForSave(_save, trainer.Name, NameField.TrainerName, _save.MaxStringLengthTrainer) };
+        if (_save is SAV3 sav3 && !string.Equals(_save.OT, trainer.Name, StringComparison.Ordinal))
+            PrefillTrainerName3(sav3.SmallBlock.OriginalTrainerTrash, sav3.Japanese);
         _save.OT = trainer.Name;
         if (!string.Equals(_save.OT, trainer.Name, StringComparison.Ordinal))
             throw new InvalidOperationException("This save's character set cannot store that trainer name.");
@@ -1507,8 +1807,20 @@ public sealed class SaveEngineSession : ISaveEngineSession
             return false;
         }
 
+        // A profile name typed elsewhere may not exist in this game's charset (Latin on a
+        // Japanese Gen 1-3 save): mapped, or refused before anything changes.
+        var ownerName = profile?.OriginalTrainer ?? _save.OT;
+        if (ownerName.Length > 0 && !string.Equals(ownerName, _save.OT, StringComparison.Ordinal))
+        {
+            try { ownerName = NameCharset.FitTrainerName(entity, ownerName); }
+            catch (InvalidOperationException error)
+            {
+                failure = error.Message;
+                return false;
+            }
+        }
         var wasShiny = entity.IsShiny;
-        entity.OriginalTrainerName = profile?.OriginalTrainer ?? _save.OT;
+        SetOriginalTrainerName(entity, ownerName, _save);
         entity.TID16 = (ushort)Math.Clamp(profile?.TID ?? _save.TID16, 0, ushort.MaxValue);
         entity.SID16 = entity.Format < 3 || entity.VC
             ? (ushort)0
@@ -1524,7 +1836,7 @@ public sealed class SaveEngineSession : ISaveEngineSession
         entity.SetHandlerAndMemory(ownerInfo, before.EncounterOriginal);
         // Handler repair follows PKHeX transfer rules (VC entities cannot store a SID,
         // for example); ownership is reapplied within those format limits.
-        entity.OriginalTrainerName = ownerInfo.OT;
+        SetOriginalTrainerName(entity, ownerInfo.OT, _save);
         entity.TID16 = ownerInfo.TID16;
         entity.SID16 = entity.Format < 3 || entity.VC ? (ushort)0 : ownerInfo.SID16;
         entity.OriginalTrainerGender = ownerInfo.Gender;
@@ -1548,6 +1860,34 @@ public sealed class SaveEngineSession : ISaveEngineSession
             return false;
         }
         return true;
+    }
+
+    /// <summary>Writes an OT name the way a Gen 3 Pokémon gets one. The games copy the save's
+    /// name buffer byte for byte, and the naming screen pre-fills that buffer with terminators
+    /// (Japanese: 5 characters and a terminator, the alignment bytes stay zero). A plain
+    /// overwrite keeps the old name's tail after the new terminator, which PKHeX rightly flags
+    /// as "Final terminator missing". Other formats have no such buffer rule.</summary>
+    internal static void SetOriginalTrainerName(PKM entity, string name, SaveFile? owner = null)
+    {
+        if (entity is PK3 pk3)
+        {
+            var trash = pk3.OriginalTrainerTrash;
+            if (owner is SAV3 sav3 && sav3.Japanese == pk3.Japanese && string.Equals(sav3.OT, name, StringComparison.Ordinal))
+            {
+                sav3.SmallBlock.OriginalTrainerTrash[..trash.Length].CopyTo(trash);
+                return;
+            }
+            PrefillTrainerName3(trash, pk3.Japanese);
+        }
+        entity.OriginalTrainerName = name;
+    }
+
+    /// <summary>The Gen 3 naming screen's buffer before a name is written: terminators for
+    /// every character the language allows plus one, zero beyond.</summary>
+    private static void PrefillTrainerName3(Span<byte> buffer, bool japanese)
+    {
+        buffer.Clear();
+        buffer[..Math.Min(buffer.Length, japanese ? 6 : 8)].Fill(StringConverter3.TerminatorByte);
     }
 
     /// <summary>Mirrors PKHeX's trainer-name verifier: fixed-OT trades, event gifts,
@@ -1597,7 +1937,10 @@ public sealed class SaveEngineSession : ISaveEngineSession
     public IReadOnlyList<string> GetItemNames()
     {
         ThrowIfDisposed();
-        return GameInfo.Strings.GetItemStrings(_save.Context, _save.Version);
+        var names = GameInfo.Strings.GetItemStrings(_save.Context, _save.Version);
+        // Legends: Z-A's table ends in ids PKHeX leaves without a string at all. Every reader
+        // treats an empty name as "no such item", so an unnamed id is handed over as one.
+        return names.Contains(null!) ? [.. names.Select(name => name ?? "")] : names;
     }
 
     public IReadOnlyList<int> GetPouchLegalItems(string pouchName)
@@ -1727,7 +2070,8 @@ public sealed class SaveEngineSession : ISaveEngineSession
                     entity.Species == 0 ? string.Empty : SpeciesName.GetSpeciesName(entity.Species, (int)LanguageID.English),
                     entity.Species == 0 ? string.Empty : entity.Nickname,
                     entity.Species == 0 ? 0 : entity.CurrentLevel,
-                    facility is IDaycareExperience experience ? experience.GetDaycareEXP(slot) : null));
+                    facility is IDaycareExperience experience ? experience.GetDaycareEXP(slot) : null,
+                    entity.Species, entity.Form, entity.IsShiny));
             }
 
             result.Add(new DaycareFacility(
@@ -1790,14 +2134,38 @@ public sealed class SaveEngineSession : ISaveEngineSession
 
     // ── Fashion ────────────────────────────────────────────────────────────
 
-    public bool SupportsLegalFashionUnlock => _save is SAV8SWSH;
+    public bool SupportsLegalFashionUnlock => _save is SAV8SWSH or SAV6XY;
 
     public void UnlockAllLegalFashion()
     {
         ThrowIfDisposed();
-        if (_save is not SAV8SWSH save)
-            throw new NotSupportedException("Legal wardrobe unlocks are currently supported for Pokémon Sword and Shield only.");
-        save.Fashion.UnlockAllLegal();
+        switch (_save)
+        {
+            case SAV8SWSH swsh: swsh.Fashion.UnlockAllLegal(); break;
+            // PKHeX's X/Y routine writes the fixed "everything owned" pattern, which keeps
+            // the unused and unobtainable bits clear.
+            case SAV6XY xy: xy.Fashion.UnlockAllAccessories(); break;
+            default: throw new NotSupportedException("Legal wardrobe unlocks are supported for Pokémon X, Y, Sword and Shield only.");
+        }
+    }
+
+    /// <summary>The X/Y Style field is one byte; PKHeX's trainer editor accepts 0-255.</summary>
+    public const int MaxStylePoints = byte.MaxValue;
+
+    public bool SupportsStylePoints => _save is SAV6XY;
+
+    public int GetStylePoints()
+    {
+        ThrowIfDisposed();
+        return _save is SAV6XY xy ? xy.Situation.Style : 0;
+    }
+
+    public void SetStylePoints(int value)
+    {
+        ThrowIfDisposed();
+        if (_save is not SAV6XY xy)
+            throw new NotSupportedException("Style points exist in Pokémon X and Y only.");
+        xy.Situation.Style = Math.Clamp(value, 0, MaxStylePoints);
     }
 
     // ── Mystery Gift inbox ────────────────────────────────────────────────
@@ -1866,7 +2234,55 @@ public sealed class SaveEngineSession : ISaveEngineSession
             BPMax: MaxBattlePoints,
             SupportsCoins: SupportsCoins,
             Coins: SupportsCoins ? ReadCoins() : 0,
-            CoinsMax: _save.MaxCoins);
+            CoinsMax: _save.MaxCoins,
+            SupportsWatts: SupportsWatts,
+            Watts: SupportsWatts ? ReadWatts() : 0,
+            WattsMax: MaxSevenDigits,
+            SupportsFestaCoins: _save is SAV7,
+            FestaCoins: _save is SAV7 s7 ? s7.Festa.FestaCoins : 0,
+            FestaCoinsMax: MaxSevenDigits,
+            SupportsLeaguePoints: SupportsLeaguePoints,
+            LeaguePoints: SupportsLeaguePoints ? (int)Math.Min(((SAV9SV)_save).LeaguePoints, MaxSevenDigits) : 0,
+            LeaguePointsMax: MaxSevenDigits,
+            SupportsBlueberryPoints: SupportsBlueberryPoints,
+            BlueberryPoints: SupportsBlueberryPoints ? (int)Math.Min(((SAV9SV)_save).BlueberryPoints, MaxSevenDigits) : 0,
+            BlueberryPointsMax: MaxSevenDigits);
+    }
+
+    /// <summary>Watts, Festival Coins, League Points and Blueberry Points all show seven
+    /// digits in-game; PKHeX caps Festival Coins and Sword/Shield Watts there too.</summary>
+    private const int MaxSevenDigits = 9_999_999;
+
+    private bool SupportsWatts => _save is SAV4HGSS or SAV8SWSH;
+
+    // Scarlet/Violet keep both as u32 blocks. The Indigo Disk adds the Blueberry one, so an
+    // older save has nowhere to keep them; a block not yet typed (as on a blank save) holds no value.
+    private bool SupportsLeaguePoints => HasUInt32Block(SaveBlockAccessor9SV.KLeaguePoints);
+    private bool SupportsBlueberryPoints => HasUInt32Block(SaveBlockAccessor9SV.KBlueberryPoints);
+
+    private bool HasUInt32Block(uint key) =>
+        _save is SAV9SV sv && sv.Blocks.TryGetBlock(key, out var block) && block.Type == SCTypeCode.UInt32;
+
+    private int ReadWatts() => _save switch
+    {
+        SAV4HGSS hgss => (int)Math.Min(hgss.PokewalkerWatts, MaxSevenDigits),
+        SAV8SWSH sw => (int)Math.Min(sw.MyStatus.Watt, MaxSevenDigits),
+        _ => 0,
+    };
+
+    private void WriteWatts(int value)
+    {
+        var clamped = Math.Clamp(value, 0, MaxSevenDigits);
+        switch (_save)
+        {
+            case SAV4HGSS hgss: hgss.PokewalkerWatts = (uint)clamped; break;
+            case SAV8SWSH sw:
+                sw.MyStatus.Watt = (uint)clamped;
+                // The lifetime total never sits below what is held, as in the game.
+                if (sw.GetRecord(Record8.WattTotal) < clamped)
+                    sw.SetRecord(Record8.WattTotal, clamped);
+                break;
+        }
     }
 
     public void SetTrainerStats(TrainerStatsEdit edit)
@@ -1883,6 +2299,15 @@ public sealed class SaveEngineSession : ISaveEngineSession
             WriteBattlePoints(bp);
         if (edit.Coins is int coins && SupportsCoins)
             WriteCoins(coins);
+        if (edit.Watts is int watts && SupportsWatts)
+            WriteWatts(watts);
+        // Festival Coins' setter also keeps the lifetime total in step with the coins spent.
+        if (edit.FestaCoins is int festa && _save is SAV7 s7)
+            s7.Festa.FestaCoins = Math.Clamp(festa, 0, MaxSevenDigits);
+        if (edit.LeaguePoints is int lp && SupportsLeaguePoints)
+            ((SAV9SV)_save).LeaguePoints = (uint)Math.Clamp(lp, 0, MaxSevenDigits);
+        if (edit.BlueberryPoints is int bbp && SupportsBlueberryPoints)
+            ((SAV9SV)_save).BlueberryPoints = (uint)Math.Clamp(bbp, 0, MaxSevenDigits);
     }
 
     private int ReadBattlePoints() => _save switch
@@ -1969,7 +2394,7 @@ public sealed class SaveEngineSession : ISaveEngineSession
         ThrowIfDisposed();
         ValidateCoordinates(box, slot);
         var e = GetEntityCore(box, slot);
-        string Loc(bool egg, ushort loc) => GameInfo.GetLocationName(egg, loc, e.Format, e.Generation, e.Version) ?? $"#{loc}";
+        string Loc(bool egg, ushort loc) => LocationNames.Of(e, loc, egg) is { Length: > 0 } name ? name : $"#{loc}";
         var met = e.MetDate;
         var eggDate = e.EggMetDate;
         return new MetInfo(
@@ -1981,7 +2406,8 @@ public sealed class SaveEngineSession : ISaveEngineSession
             e.Language, LanguageName(e),
             e is IFatefulEncounter { FatefulEncounter: true },
             e.TID16, e.SID16,
-            WasEgg: HatchedFromEgg(e), SupportsWasEgg: e.Format >= 4);
+            WasEgg: HatchedFromEgg(e), SupportsWasEgg: e.Format >= 4,
+            SixDigitIds: e.TrainerIDDisplayFormat == TrainerIDFormat.SixDigit);
     }
 
     /// <summary>
@@ -2101,6 +2527,10 @@ public sealed class SaveEngineSession : ISaveEngineSession
         var list = FormConverter.GetFormList((ushort)species, strings.Types, strings.forms, _save.Context);
         return Luminescent.LumiData.IsLumi(_save) ? Luminescent.LumiData.FormList((ushort)species, list, strings.Types, strings.forms) : list;
     }
+
+    public bool StoresAnyAbility => _save.Generation >= 4;
+
+    public bool StoresMove(int move) => move == 0 || (move > 0 && move <= _save.MaxMoveID);
 
     public IReadOnlyList<int> GetAbilityChoices(int species, int form)
     {
@@ -2301,6 +2731,25 @@ public sealed class SaveEngineSession : ISaveEngineSession
 
         e.RefreshChecksum();
         SetEntityCore(box, slot, e);
+    }
+
+    /// <summary>
+    /// Writes a move the way the games teach one: the slot starts with no PP Ups and full
+    /// PP for that move in the entity's own generation (Recover is 20 PP in Gen 3, 5 in
+    /// Gen 9). Keeping the old move's PP behind flags a boxed Pokémon whose PP must be
+    /// healed ("PP should be 20"), and a newly filled slot would sit at 0 PP.
+    /// </summary>
+    private static void SetMoveFresh(PKM e, int index, int move)
+    {
+        var id = (ushort)move;
+        var pp = id == 0 ? 0 : e.GetMovePP(id, 0);
+        switch (index)
+        {
+            case 0: e.Move1 = id; e.Move1_PPUps = 0; e.Move1_PP = pp; break;
+            case 1: e.Move2 = id; e.Move2_PPUps = 0; e.Move2_PP = pp; break;
+            case 2: e.Move3 = id; e.Move3_PPUps = 0; e.Move3_PP = pp; break;
+            default: e.Move4 = id; e.Move4_PPUps = 0; e.Move4_PP = pp; break;
+        }
     }
 
     private static void SetPPUps(PKM e, IReadOnlyList<int> values)
@@ -2517,22 +2966,70 @@ public sealed class SaveEngineSession : ISaveEngineSession
         SetEntityCore(box, slot, e);
     }
 
-    private static string MarkingName(int index) => (uint)index < (uint)MarkingNames.Length ? MarkingNames[index] : $"Mark {index + 1}";
+    internal static string MarkingName(int index) => (uint)index < (uint)MarkingNames.Length ? MarkingNames[index] : $"Mark {index + 1}";
     private static byte ClampByte(int value) => (byte)Math.Clamp(value, byte.MinValue, byte.MaxValue);
 
     private int[] GetTypes(ushort species, byte form)
     {
-        var personal = _save.Personal.GetFormEntry(species, form);
-        return personal.Type1 == personal.Type2 ? [personal.Type1] : [personal.Type1, personal.Type2];
+        return PersonalTypes.Of(_save.Personal.GetFormEntry(species, form));
+    }
+
+    public bool PackListBoxes()
+    {
+        ThrowIfDisposed();
+        if (_save is not (SAV1 or SAV2)) return false;
+        var packed = false;
+        for (var box = 0; box < _save.BoxCount; box++)
+        {
+            var stored = Enumerable.Range(0, _save.BoxSlotCount).Select(slot => _save.GetBoxSlotAtIndex(box, slot)).ToArray();
+            var present = stored.Where(pk => pk.Species != 0).ToArray();
+            // Already a list: every Pokémon sits before every empty slot.
+            if (stored.Take(present.Length).All(pk => pk.Species != 0)) continue;
+            for (var slot = 0; slot < stored.Length; slot++)
+                _save.SetBoxSlotAtIndex(slot < present.Length ? present[slot] : _save.BlankPKM, box, slot, ImportNone);
+            packed = true;
+        }
+        return packed;
     }
 
     public ReadOnlyMemory<byte> Serialize()
     {
         ThrowIfDisposed();
-        return SramPadding.Restore(_save.Write().Span, _originalBytes);
+        var written = _save.Write().ToArray();
+        if (_save is SAV3)
+            KeepUntouchedExtraSectorFooters(written, _originalBytes);
+        return SramPadding.Restore(written, _originalBytes);
     }
 
-    public bool ValidateUnchangedRoundTrip() => Serialize().Span.SequenceEqual(_originalBytes);
+    /// <summary>
+    /// PKHeX stamps a checksum at 0xFF4 of the four extra Gen 3 sectors (Hall of Fame,
+    /// e-Reader / Trainer Hill, Recorded Battle) on every write. Emerald's recorded battle
+    /// (sector 31) keeps its own checksum inside its data and leaves 0xFF4 at zero, so a
+    /// vanilla save holding a recorded battle never round-tripped: the structural guard then
+    /// called it a corrupting layout and locked it read-only (GitHub #22). When a sector's
+    /// data is untouched, its original footer is handed back; an edited sector keeps
+    /// PKHeX's checksum.
+    /// </summary>
+    private static void KeepUntouchedExtraSectorFooters(byte[] written, byte[] originalFile)
+    {
+        const int sectorSize = 0x1000, footer = 0xFF4, firstExtra = 0x1C000;
+        // PKHeX keeps some emulator footers itself (the written image then has the file's length).
+        var decoded = RetroArchSaveContainer.Decode(originalFile);
+        var original = decoded.Length == written.Length ? decoded : SramPadding.Trim(decoded);
+        if (original.Length != written.Length || written.Length < firstExtra + 4 * sectorSize)
+            return;
+        for (var sector = firstExtra; sector < firstExtra + 4 * sectorSize; sector += sectorSize)
+        {
+            if (!written.AsSpan(sector, footer).SequenceEqual(original.AsSpan(sector, footer)))
+                continue;
+            original.AsSpan(sector + footer, sectorSize - footer).CopyTo(written.AsSpan(sector + footer));
+        }
+    }
+
+    public bool ValidateUnchangedRoundTrip()
+    {
+        return Serialize().Span.SequenceEqual(_originalBytes);
+    }
 
     // ── Pokémon Compass (S/V romhack v2.1.x) ──
     // Compass keeps the vanilla S/V save format and adds SCBlocks keyed by FNV-1a
@@ -2653,7 +3150,7 @@ public sealed class LegalityService : ILegalityService
         var analysis = new LegalityAnalysis(engineSession.GetEntity(box, slot));
         var report = analysis.Report(verbose: false);
         var lines = report.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        return new LegalityReport(analysis.Valid, lines.Length == 0 ? ["No findings."] : lines);
+        return new LegalityReport(analysis.Valid, lines.Length == 0 ? ["No findings."] : lines, LegalityChecks.Group(analysis));
     }
 
     public IReadOnlyList<SlotLegality> Sweep(ISaveEngineSession session,
@@ -2677,7 +3174,7 @@ public sealed class LegalityService : ILegalityService
             results.Add(new SlotLegality(
                 summary.Box, summary.Slot, report.Valid,
                 report.Valid ? string.Empty : report.Lines.FirstOrDefault() ?? "Illegal.",
-                report.Lines));
+                report.Lines, report.Checks));
             onProgress?.Invoke(i + 1, occupied.Count);
         }
         return results;

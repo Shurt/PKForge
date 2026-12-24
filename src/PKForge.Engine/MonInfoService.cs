@@ -26,9 +26,14 @@ public sealed class MonInfoService : IMonInfoService
         var save = engine.SaveFile;
         var context = save.Context;
         PKM? stored = null;
-        try { stored = engine.GetEntity(box, slot); }
-        catch (ArgumentException) { }
-        var learn = stored is { Species: > 0 } ? LearnSources(stored, species, form, save) : new Dictionary<int, MoveLearn>();
+        if (box != IMonInfoService.NoSlot)
+        {
+            try { stored = engine.GetEntity(box, slot); }
+            catch (ArgumentException) { }
+        }
+        var learn = stored is { Species: > 0 } ? LearnSources(stored, species, form, save)
+            : species is > 0 ? SpeciesLearnSources(save, species.Value, form ?? 0)
+            : new Dictionary<int, MoveLearn>();
 
         var dummied = MoveInfo.GetDummiedMovesHashSet(context);
         var types = MoveInfo.GetTypeTable(context);
@@ -101,10 +106,75 @@ public sealed class MonInfoService : IMonInfoService
                 else source = new MoveLearn(LearnKind.Special);
                 result[move] = source;
             }
+            // Egg moves of its line it could only know by hatching: "possibly legal", not Illegal.
+            foreach (var move in EggOnlyMoves(pk, la, pk.Version == default ? save.Version : pk.Version))
+                if ((uint)move < (uint)all.Length && !all[move]) result[move] = new MoveLearn(LearnKind.EggIfHatched);
         }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or IndexOutOfRangeException)
         {
             return FallbackLearnset(pk, save);
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// The egg moves its evolution line's base would know on hatching in <paramref name="version"/>,
+    /// when its matched encounter is not an egg: moves whose legality depends on the encounter.
+    /// Empty for hatched Pokémon (their egg moves are already judged); lines that do not breed
+    /// have no egg moves.
+    /// </summary>
+    internal static IReadOnlyCollection<ushort> EggOnlyMoves(PKM pk, LegalityAnalysis la, GameVersion version)
+    {
+        try
+        {
+            var enc = la.EncounterMatch;
+            if (enc.IsEgg || pk.IsEgg) return [];
+            var chain = la.Info.EvoChainsAllGens.Get(pk.Context);
+            var (species, form) = chain.Length > 0 ? (chain[^1].Species, chain[^1].Form) : (pk.Species, pk.Form);
+            return GameData.GetLearnSource(version).GetEggMoves(species, form).ToArray();
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or IndexOutOfRangeException)
+        {
+            return [];
+        }
+    }
+
+    /// <summary>
+    /// What a species learns in this game before any Pokémon of it exists (the creation
+    /// wizard): its level-up moves with their levels, then machines, tutors and egg moves,
+    /// from PKHeX's learn source for the game. Moves only a pre-evolution learns are not
+    /// included; the legalizer still has the last word on the moveset.
+    /// </summary>
+    internal static Dictionary<int, MoveLearn> SpeciesLearnSources(SaveFile save, int species, int form)
+    {
+        var result = new Dictionary<int, MoveLearn>();
+        try
+        {
+            var pk = save.BlankPKM;
+            pk.Species = (ushort)species;
+            pk.Form = (byte)Math.Max(0, form);
+            pk.CurrentLevel = 100;
+            var source = GameData.GetLearnSource(save.Version);
+            var evo = new EvoCriteria { Species = pk.Species, Form = pk.Form, LevelMax = 100, LevelMin = 1 };
+            var flags = new bool[save.MaxMoveID + 1];
+            var learnset = LearnsetFor(save.Version, pk.Species, pk.Form);
+            void Mark(MoveSourceType type, Func<int, MoveLearn> kind)
+            {
+                Array.Clear(flags);
+                source.GetAllMoves(flags, pk, evo, type);
+                for (var move = 1; move < flags.Length; move++)
+                    if (flags[move] && !result.ContainsKey(move)) result[move] = kind(move);
+            }
+            Mark(MoveSourceType.LevelUp, move => new MoveLearn(LearnKind.LevelUp,
+                learnset is not null && learnset.TryGetLevelLearnMove((ushort)move, out var level) ? level : 0));
+            Mark(MoveSourceType.AllMachines, _ => new MoveLearn(LearnKind.Machine));
+            Mark(MoveSourceType.AllTutors, _ => new MoveLearn(LearnKind.Tutor));
+            foreach (var egg in source.GetEggMoves(pk.Species, pk.Form))
+                result.TryAdd(egg, new MoveLearn(LearnKind.Egg));
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or IndexOutOfRangeException)
+        {
+            // An unknown species for this game: no learn data, the plain list stands in.
         }
         return result;
     }
@@ -155,8 +225,8 @@ public sealed class MonInfoService : IMonInfoService
     {
         ArgumentNullException.ThrowIfNull(session);
         if (session is not SaveEngineSession engine)
-            return session.GetAbilityChoices(species, form)
-                .Select((id, i) => new AbilityChoice(id, SlotLabels[Math.Min(i, 2)], DexFacts.Ability(id) ?? "")).ToList();
+            return session.GetAbilitySlots(species, form)
+                .Select(choice => new AbilityChoice(choice.Ability, SlotLabels[choice.Slot], DexFacts.Ability(choice.Ability) ?? "")).ToList();
 
         var personal = engine.SaveFile.Personal.GetFormEntry((ushort)species, (byte)Math.Max(0, form));
         var list = new List<AbilityChoice>(personal.AbilityCount);
@@ -254,7 +324,7 @@ public sealed class MonInfoService : IMonInfoService
             return new SpeciesCard(species, form, session.GetSpeciesTypes(species), session.GetBaseStats(species), abilities, null);
 
         var p = engine.SaveFile.Personal.GetFormEntry((ushort)species, (byte)Math.Max(0, form));
-        IReadOnlyList<int> types = p.Type1 == p.Type2 ? [p.Type1] : [p.Type1, p.Type2];
+        IReadOnlyList<int> types = PersonalTypes.Of(p);
         return new SpeciesCard(species, form, types, new BaseStats(p.HP, p.ATK, p.DEF, p.SPA, p.SPD, p.SPE),
             abilities, engine.Generation >= 2 ? new GenderRatio(p.Gender) : null);
     }
@@ -264,7 +334,7 @@ public sealed class MonInfoService : IMonInfoService
     {
         ArgumentNullException.ThrowIfNull(session);
         ArgumentNullException.ThrowIfNull(instructions);
-        if (session is not SaveEngineSession engine) return new BatchDryRun(0, 0, 0, 0);
+        if (session is not SaveEngineSession engine) return session.RehearseBatch(instructions, boxes, slots) ?? new BatchDryRun(0, 0, 0, 0);
         var save = engine.SaveFile;
 
         IEnumerable<(int Box, int Slot)> Targets()

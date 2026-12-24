@@ -189,7 +189,7 @@ public static class BankEntryEditor
                 VerticalOptions = LayoutOptions.Center,
                 InputTransparent = true,
             };
-            _spriteView.PaintSurface += PaintSprite;
+            _spriteView.PaintSurface += PaintGuard.Wrap("BankEntryEditor.PaintSprite", PaintSprite);
 
             _genderIcon = new Image { WidthRequest = 20, HeightRequest = 20, VerticalOptions = LayoutOptions.Center };
             _shinyIcon = new Image { WidthRequest = 20, HeightRequest = 20, VerticalOptions = LayoutOptions.Center, Source = PksmIcons.Source("shiny") };
@@ -673,8 +673,8 @@ public static class BankEntryEditor
 
             var labels = new List<string>();
             if (current is not null)
-                labels.Add($"Current trainer · {current.Name} · {current.TID}/{current.SID}");
-            labels.AddRange(profiles.Select(p => $"{p.DisplayName} · {p.OriginalTrainer} · {p.TID}/{p.SID}"));
+                labels.Add($"Current trainer · {current.Name} · {current.Ids}");
+            labels.AddRange(profiles.Select(p => $"{p.DisplayName} · {p.OriginalTrainer} · {p.Ids}"));
             if (labels.Count == 0)
             {
                 await EditorMenu.ShowAsync(_host, "Make mine",
@@ -686,7 +686,7 @@ public static class BankEntryEditor
             if (choice is null) return;
             var index = labels.IndexOf(choice);
             var profile = index == 0 && current is not null
-                ? new TrainerProfile("current", "Current trainer", current.Name, current.TID, current.SID, current.Gender)
+                ? new TrainerProfile("current", "Current trainer", current.Name, current.TID, current.SID, current.Gender, current.SixDigitIds)
                 : profiles[index - (current is not null ? 1 : 0)];
             var outcome = _session.MakeMine(0, 0, profile);
             if (!outcome.Success)

@@ -80,11 +80,11 @@ public sealed class EventDatabaseService : IEventDatabaseService
 
     public IReadOnlyList<EventGift> GetGifts(ISaveEngineSession session)
     {
-        if (session is not SaveEngineSession engineSession) return [];
+        if (GiftSave(session) is not { } save) return [];
         var strings = GameInfo.Strings;
         var result = new List<EventGift>();
         var seen = new Dictionary<string, int>(StringComparer.Ordinal); // content key → index in result
-        var raw = GetRawGifts(engineSession.SaveFile);
+        var raw = GetRawGifts(save);
         for (var index = 0; index < raw.Count; index++)
         {
             var gift = raw[index];
@@ -197,13 +197,17 @@ public sealed class EventDatabaseService : IEventDatabaseService
         return items;
     }
 
-    public EventGiftSaveProfile? GetSaveProfile(ISaveEngineSession session) =>
-        session is SaveEngineSession engineSession
-            ? new EventGiftSaveProfile(
-                engineSession.SaveFile.Generation,
-                engineSession.SaveFile.Language,
-                engineSession.GameNames.Count > 0 ? engineSession.GameNames[0] : engineSession.SaveFile.Version.ToString())
-            : null;
+    public EventGiftSaveProfile? GetSaveProfile(ISaveEngineSession session) => session switch
+    {
+        SaveEngineSession engineSession => new EventGiftSaveProfile(
+            engineSession.SaveFile.Generation,
+            engineSession.SaveFile.Language,
+            engineSession.GameNames.Count > 0 ? engineSession.GameNames[0] : engineSession.SaveFile.Version.ToString()),
+        _ => null,
+    };
+
+    /// <summary>The save a card is made for, null when this session has none to make it with.</summary>
+    private static SaveFile? GiftSave(ISaveEngineSession session) => (session as SaveEngineSession)?.SaveFile;
 
     /// <summary>The card's language restriction, the way distributions expressed it: gen 5
     /// PGFs and gen 6/7 wonder cards carry a RestrictLanguage byte (0 = every language).
@@ -256,9 +260,8 @@ public sealed class EventDatabaseService : IEventDatabaseService
 
     public GenerationOutcome Receive(ISaveEngineSession session, int giftId, int box, int slot)
     {
-        if (session is not SaveEngineSession engineSession)
+        if (GiftSave(session) is not { } save)
             return new GenerationOutcome(false, "Unsupported session type.");
-        var save = engineSession.SaveFile;
 
         var gifts = GetRawGifts(save);
         if (giftId < 0 || giftId >= gifts.Count)
@@ -269,7 +272,7 @@ public sealed class EventDatabaseService : IEventDatabaseService
         if (created.Species == 0)
             return new GenerationOutcome(false, "This gift could not be converted for your save.");
 
-        save.SetBoxSlotAtIndex(created, box, slot, EntityImportSettings.None);
+        save.SetBoxSlotAtIndex(created, box, slot, NewcomerImport.For(save, created));
         // Read back the stored entity; save import can update handler/checksum fields.
         var receiptWarning = RecordReceipt(gift, save.GetBoxSlotAtIndex(box, slot));
         return new GenerationOutcome(true, "Here's your gift. Take good care of it!" + receiptWarning);
@@ -277,9 +280,8 @@ public sealed class EventDatabaseService : IEventDatabaseService
 
     public GenerationOutcome ReceiveItems(ISaveEngineSession session, int giftId)
     {
-        if (session is not SaveEngineSession engineSession)
+        if (GiftSave(session) is not { } save)
             return new GenerationOutcome(false, "Unsupported session type.");
-        var save = engineSession.SaveFile;
         var gifts = GetRawGifts(save);
         if (giftId < 0 || giftId >= gifts.Count || gifts[giftId] is not { IsItem: true } gift)
             return new GenerationOutcome(false, "Unknown item gift.");
@@ -315,16 +317,31 @@ public sealed class EventDatabaseService : IEventDatabaseService
 
     public SlotExport? ExportCard(ISaveEngineSession session, int giftId)
     {
-        if (session is not SaveEngineSession engineSession) return null;
-        var gifts = GetRawGifts(engineSession.SaveFile);
+        if (GiftSave(session) is not { } save) return null;
+        var gifts = GetRawGifts(save);
         if (giftId < 0 || giftId >= gifts.Count || gifts[giftId] is not DataMysteryGift gift) return null;
         return new SlotExport(gift.Write().ToArray(), SafeName($"{gift.CardID:0000} {gift.CardTitle}") + "." + gift.Extension);
     }
 
+    public EventGift? Identify(ISaveEngineSession session, byte[] card, string fileName)
+    {
+        ArgumentNullException.ThrowIfNull(card);
+        if (GiftSave(session) is not { } save || MysteryGiftSlotService.Parse(card, fileName) is not { } gift) return null;
+        // A raw file does not carry the restrictions the embedded database keeps beside a card:
+        // match on what both have, and only when that names a single card.
+        if (ContentKey(gift) is not { } key) return null;
+        var payload = PayloadKey(key);
+        var raw = GetRawGifts(save);
+        var same = GetGifts(session).Where(g => ContentKey(raw[g.Id]) is { } other && PayloadKey(other) == payload).Take(2).ToArray();
+        return same.Length == 1 ? same[0] : null;
+    }
+
+    /// <summary>A <see cref="ContentKey"/> without the restrictions kept outside the card bytes.</summary>
+    internal static string PayloadKey(string key) => key[..key.IndexOf(':')] + key[key.LastIndexOf(':')..];
+
     public SlotExport? ExportEntity(ISaveEngineSession session, int giftId)
     {
-        if (session is not SaveEngineSession engineSession) return null;
-        var save = engineSession.SaveFile;
+        if (GiftSave(session) is not { } save) return null;
         var gifts = GetRawGifts(save);
         if (giftId < 0 || giftId >= gifts.Count || !gifts[giftId].IsEntity) return null;
         var created = gifts[giftId].ConvertToPKM(save);

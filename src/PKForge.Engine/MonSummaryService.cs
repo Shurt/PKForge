@@ -18,7 +18,7 @@ public sealed class MonSummaryService(IGameDataService data, IMonInfoService inf
     {
         ArgumentNullException.ThrowIfNull(session);
         var d = session.ReadEntity(box, slot);
-        if (d.IsEmpty || d.Species <= 0) return null;
+        if (d.IsEmpty) return null;
         var generation = session.Generation;
 
         var entity = session is SaveEngineSession engine ? engine.GetEntity(box, slot) : null;
@@ -43,17 +43,18 @@ public sealed class MonSummaryService(IGameDataService data, IMonInfoService inf
         var personality = rng is null ? (uint?)null : generation >= 6 && rng.EncryptionConstant is { } ec ? ec : rng.Pid;
         var potential = Try(() => session.GetPotential(box, slot));
         var ribbons = Try(() => session.GetRibbons(box, slot)) ?? [];
-        var owned = ribbons.Where(r => r.Value > 0).ToList();
+        var owned = ribbons.Where(r => r.Value > 0 && !r.IsReadOnly).ToList(); // Gen 3's derived totals would count twice
         var pokerus = Try(() => session.GetPokerus(box, slot));
         var cosmetics = Try(() => session.GetCosmetics(box, slot));
         var isEgg = met?.IsEgg ?? session.Snapshot.Slots.Any(s => s.Box == box && s.Slot == slot && s.IsEgg);
 
         var legal = (bool?)null;
         IReadOnlyList<string> lines = [];
+        IReadOnlyList<LegalityCheck>? checks = null;
         if (analyzeLegality && session.SupportsLegalityAnalysis)
         {
             var report = Try(() => legality.Analyze(session, box, slot));
-            if (report is not null) (legal, lines) = (report.Valid, report.Lines);
+            if (report is not null) (legal, lines, checks) = (report.Valid, report.Lines, report.Checks);
         }
 
         return new MonSummary(
@@ -80,10 +81,12 @@ public sealed class MonSummaryService(IGameDataService data, IMonInfoService inf
             owned.Count(r => !r.IsMark), owned.Count(r => r.IsMark), owned.Select(r => r.Name).ToList(),
             legal, lines,
             Try(() => MonFieldService.Describe(session, box, slot)),
-            SummaryTraits(session, box, slot, d, entity))
+            SummaryTraits(session, box, slot, d, entity),
+            checks)
         {
             // The MOVES page marks each move legal / not legal with the engine's reason.
             MoveVerdicts = legal is null || entity is null ? null : Try(() => LegalityAssistService.GetMoveLegality(entity)),
+            HistoryKey = entity is not null && PokemonHistoryService.Covers(entity) ? PokemonHistoryService.Soul(entity) : null,
         };
     }
 

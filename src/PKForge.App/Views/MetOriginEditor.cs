@@ -22,6 +22,11 @@ public static class MetOriginEditor
         while (true)
         {
             MetInfo m;
+            void Write(TrainerIds ids)
+            {
+                session.ApplyMetEdit(box, slot, new MetEdit(TID: ids.Tid, SID: ids.Sid));
+                dirty = true;
+            }
             try { m = session.GetMetInfo(box, slot); }
             catch (Exception error) { await EditorMenu.ShowAsync(host, "Met / origin", error.Message, "OK"); return dirty; }
 
@@ -51,8 +56,8 @@ public static class MetOriginEditor
             }
             options.Add(new($"Language · {m.LanguageName}"));
             options.Add(new($"Fateful encounter · {(m.Fateful ? "yes" : "no")}"));
-            options.Add(new($"Trainer ID · {m.TID:00000}"));
-            options.Add(new($"Secret ID · {m.SID:00000}"));
+            options.Add(new($"Trainer ID · {m.Ids.TidText}"));
+            options.Add(new($"Secret ID · {m.Ids.SidText}"));
 
             var choice = await EditorMenu.ShowAsync(host, "Met / origin", null, options.ToArray());
             if (choice is null) return dirty;
@@ -107,13 +112,13 @@ public static class MetOriginEditor
             }
             else if (choice.StartsWith("Trainer ID", StringComparison.Ordinal))
             {
-                var id = await StatsPopup.ShowSingleAsync(host, "Trainer ID (TID)", m.TID, 65535);
-                if (id is { } v) { session.ApplyMetEdit(box, slot, new MetEdit(TID: v)); dirty = true; }
+                var id = await StatsPopup.ShowSingleAsync(host, "Trainer ID (TID)", m.Ids.ShownTid, m.Ids.MaxShownTid, $"0 - {m.Ids.MaxShownTid}");
+                if (id is { } v) Write(m.Ids.WithShownTid(v));
             }
             else if (choice.StartsWith("Secret ID", StringComparison.Ordinal))
             {
-                var id = await StatsPopup.ShowSingleAsync(host, "Secret ID (SID)", m.SID, 65535);
-                if (id is { } v) { session.ApplyMetEdit(box, slot, new MetEdit(SID: v)); dirty = true; }
+                var id = await StatsPopup.ShowSingleAsync(host, "Secret ID (SID)", m.Ids.ShownSid, m.Ids.MaxShownSid, $"0 - {m.Ids.MaxShownSid}");
+                if (id is { } v) Write(m.Ids.WithShownSid(v));
             }
         }
     }
@@ -150,6 +155,7 @@ internal sealed class EditorMenu : IPadHandler
     private readonly Grid _host;
     private readonly Grid _overlay;
     private readonly GamepadRouter? _router;
+    private readonly ScrollView _scroll;
     private int _index;
 
     /// <summary>Shows the menu inside <paramref name="host"/> and returns the chosen option or null.</summary>
@@ -200,7 +206,9 @@ internal sealed class EditorMenu : IPadHandler
         content.Children.Add(grid);
         content.Children.Add(Kit.WindowHints(("A", "Choose", () => OnPadButton(PadButton.A)), ("B", "Cancel", () => Close(null))));
 
-        var window = Kit.OverlayWindow(host, content, preferredMaxWidth: 460);
+        // The menu owns its ScrollView, so the cursor of a long list (raid dens, Hall of Fame teams) stays in view.
+        _scroll = new ScrollView { Content = content };
+        var window = Kit.OverlayWindow(host, _scroll, preferredMaxWidth: 460, scroll: false);
         _overlay = Kit.AttachOverlay(host, window, () => Close(null));
 
         Highlight(0);
@@ -226,6 +234,9 @@ internal sealed class EditorMenu : IPadHandler
         _index = Math.Clamp(index, 0, _optionViews.Count - 1);
         for (var i = 0; i < _optionViews.Count; i++)
             _optionViews[i].Selected = i == _index;
+        // The first row brings the title and message back with it.
+        if (_index == 0) _scroll.ScrollToAsync(0, 0, animated: false);
+        else _scroll.ScrollToAsync(_optionViews[_index], ScrollToPosition.MakeVisible, animated: false);
     }
 
     private void Close(string? result)

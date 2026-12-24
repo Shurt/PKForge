@@ -164,13 +164,18 @@ public static class TypeFacts
     };
 }
 
-/// <summary>How a Pokémon can know a move in the open game, most useful first.</summary>
-public enum LearnKind : byte { None, LevelUp, Evolution, Machine, Tutor, Egg, Relearn, Special }
+/// <summary>How a Pokémon can know a move in the open game, most useful first.
+/// <see cref="EggIfHatched"/> is not legal for this one's encounter, but would be had it
+/// hatched from an egg (an egg move of its line on a wild or gift Pokémon).</summary>
+public enum LearnKind : byte { None, LevelUp, Evolution, Machine, Tutor, Egg, Relearn, Special, EggIfHatched }
 
 /// <summary>A learn source with its level-up level (0 when the level is not known).</summary>
 public readonly record struct MoveLearn(LearnKind Kind, int Level = 0)
 {
-    public bool IsLegal => Kind != LearnKind.None;
+    public bool IsLegal => Kind is not (LearnKind.None or LearnKind.EggIfHatched);
+
+    /// <summary>Not legal as it stands, legal had it hatched from an egg.</summary>
+    public bool IsLegalIfHatched => Kind == LearnKind.EggIfHatched;
 
     /// <summary>The picker tag: "Lv 32", "Evo", "TM", "Tutor", "Egg", "Relearn", "Special".</summary>
     public string Label => Kind switch
@@ -182,6 +187,7 @@ public readonly record struct MoveLearn(LearnKind Kind, int Level = 0)
         LearnKind.Egg => "Egg",
         LearnKind.Relearn => "Relearn",
         LearnKind.Special => "Special",
+        LearnKind.EggIfHatched => "If hatched",
         _ => "",
     };
 
@@ -195,6 +201,7 @@ public readonly record struct MoveLearn(LearnKind Kind, int Level = 0)
         LearnKind.Egg => "Egg move (breeding)",
         LearnKind.Relearn => "Relearnable / from its encounter",
         LearnKind.Special => "From its encounter or event",
+        LearnKind.EggIfHatched => "Egg move: legal if it hatched from an egg, not for its current encounter",
         _ => "Not learnable legally in this game",
     };
 }
@@ -265,8 +272,15 @@ public sealed record BatchDryRun(int Targeted, int Affected, int BecomeIllegal, 
 /// </summary>
 public interface IMonInfoService
 {
-    /// <summary>Every move of the open game with its in-game type/PP and how this mon (or <paramref name="species"/>) learns it.</summary>
+    /// <summary>
+    /// Every move of the open game with its in-game type/PP and how this mon (or <paramref name="species"/>) learns it.
+    /// With <paramref name="box"/> <see cref="NoSlot"/> there is no Pokémon yet (one being created): the moves
+    /// <paramref name="species"/> learns in this game by level up, machine, tutor or egg.
+    /// </summary>
     IReadOnlyList<MoveChoice> GetMoveChoices(ISaveEngineSession session, int box, int slot, int? species = null, int? form = null);
+
+    /// <summary>The box value meaning "no Pokémon yet" for <see cref="GetMoveChoices"/>.</summary>
+    public const int NoSlot = int.MinValue;
 
     /// <summary>One move's in-game type, category and PP with its reference numbers (no learn data); null for unknown ids.</summary>
     MoveChoice? GetMove(ISaveEngineSession session, int move);

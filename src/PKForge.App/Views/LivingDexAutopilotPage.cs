@@ -143,7 +143,7 @@ public sealed class LivingDexAutopilotPage : IPadHandler
         _detail = new Label { TextColor = UiTokens.Ink0, FontFamily = DsChrome.PixelFont, FontSize = UiTokens.TextSmall, LineBreakMode = LineBreakMode.WordWrap, MaxLines = 3, MinimumHeightRequest = 34 };
 
         _list = new SKCanvasView { EnableTouchEvents = true, VerticalOptions = LayoutOptions.Fill };
-        _list.PaintSurface += PaintList;
+        _list.PaintSurface += PaintGuard.Wrap("LivingDexAutopilotPage.PaintList", PaintList);
         _list.Touch += TouchList;
         _listFrame = new Border
         {

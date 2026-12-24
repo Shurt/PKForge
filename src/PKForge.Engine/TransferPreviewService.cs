@@ -1,4 +1,5 @@
 using PKForge.Domain;
+using PKForge.Engine.RadicalRed;
 using PKHeX.Core;
 
 namespace PKForge.Engine;
@@ -27,8 +28,8 @@ public sealed record TransferPreview(
 
     public string Verdict => Legality switch
     {
-        TransferLegality.Legal => "Legal ✓",
-        TransferLegality.Illegal => "Likely flagged as illegal ✗ (the game still loads it)",
+        TransferLegality.Legal => "Legal", // no check mark: the pixel font has none
+        TransferLegality.Illegal => "Likely flagged as illegal (the game still loads it)",
         _ => "Legality unknown",
     };
 }
@@ -64,29 +65,92 @@ public sealed class TransferPreviewService
         ArgumentNullException.ThrowIfNull(scratch);
         ArgumentNullException.ThrowIfNull(entityBytes);
 
-        var context = scratch is SaveEngineSession engine ? engine.GetEntity(box, slot).Context : EntityContext.None;
-        var before = EntityBytes.Parse(entityBytes, format, context);
-        if (before is null || before.Species == 0)
-            return null;
         // Romhack engine sessions cannot hand back the landed entity, so the diff is
-        // honestly unavailable for them; the transfer itself is unaffected.
+        // honestly unavailable for them; the transfer itself is unaffected. Their import
+        // is the only judge of the bytes: a CFRU mon going home has no PKHeX reading.
         if (scratch is not SaveEngineSession session)
         {
             if (!scratch.ImportSlot(box, slot, entityBytes, format))
                 return null;
+            var target = HackEntity.FormatOfSnapshot(scratch.Snapshot.Format);
+            var source = HackEntity.Recognize(format, entityBytes);
+            var own = source is not null && source == target;
+            // A Pokémon from another game may lose an ability the hack does not give its species.
+            var adjustments = new List<string>();
+            var crosses = !own && source is not null && target is not null && HackEntity.Crosses(source, target);
+            if (crosses)
+                CfruEntity.Arrive(entityBytes, source!, target!, out _, adjustments);
+            else if (!own && EntityBytes.Parse(entityBytes, format) is { } incoming)
+                adjustments.AddRange(CfruEntity.ImportAdjustments(incoming, scratch.Snapshot.Format));
             return new TransferPreview(
-                ["Conversion details are not available for this game's engine; the transfer itself is unchanged."],
+                [own
+                    ? "It goes back into its own game exactly as it was stored."
+                    : crosses
+                    ? "It crosses with everything it has. Only its met place becomes an in-game trade."
+                    : "Conversion details are not available for this game's engine; the transfer itself is unchanged."],
                 TransferLegality.Unknown,
-                ["This game has no offline legality analysis."]);
+                ["PKForge can't check legality in this game."], adjustments);
         }
 
+        var traveler = HackEntity.Recognize(format, entityBytes) is { } hack
+            ? HackEntity.For(entityBytes, hack, session.SaveFile, out _)
+            : null;
+        var before = traveler is not null ? traveler.Entity : EntityBytes.Parse(entityBytes, format, session.GetEntity(box, slot).Context);
+        if (before is null || before.Species == 0)
+            return null;
         var conversion = session.ImportSlotWithReport(box, slot, entityBytes, out _, format);
         if (conversion is null)
             return null;
         var after = session.GetEntity(box, slot);
         var legality = AnalyzeLegality(session, box, slot, out var lines);
-        return new TransferPreview([.. Diff(before, after)], legality, lines, conversion.Warnings, conversion.Backwards);
+        // What a ROM hack Pokémon leaves behind comes before the import's own notes.
+        IReadOnlyList<string> warnings = traveler is not null ? [.. traveler.Notes, .. conversion.Warnings] : conversion.Warnings;
+        return new TransferPreview([.. Diff(before, after, traveler?.Hack is not null)], legality, lines, warnings, conversion.Backwards);
     }
+
+    /// <summary>
+    /// The dry run of a whole batch, landing it in <paramref name="scratch"/>'s free slots exactly
+    /// as the transfer would. The first Pokémon that cannot enter refuses the batch by name. Every
+    /// warning of every Pokémon is reported (the same one once, naming whom it is about), so a
+    /// form or move lost by the fifth of ten is agreed to before anything is written.
+    /// </summary>
+    public TransferPreviewOutcome PreviewAll(ISaveEngineSession scratch, IReadOnlyList<TransferItem> items, SlotRef? startAt, string label)
+    {
+        ArgumentNullException.ThrowIfNull(scratch);
+        ArgumentNullException.ThrowIfNull(items);
+        if (items.Count == 0) return new TransferPreviewOutcome(false, "Nothing to send.");
+        var rooms = SlotPlanning.FreeSlotsFrom(scratch.Snapshot.Slots, startAt).Take(items.Count).ToArray();
+        if (rooms.Length < items.Count)
+            return new TransferPreviewOutcome(false, BankTransfers.NoRoom(label, startAt, rooms.Length, items.Count));
+
+        var previews = new List<TransferPreview>(items.Count);
+        for (var i = 0; i < items.Count; i++)
+        {
+            if (Preview(scratch, rooms[i].Box, rooms[i].Slot, items[i].Data, items[i].Format) is not { } preview)
+                return new TransferPreviewOutcome(false, BankTransfers.Refusal(scratch.Snapshot, items[i], label, null));
+            previews.Add(preview);
+        }
+        var message = $"{(items.Count == 1 ? items[0].Nickname : $"{items.Count} Pokémon")} → {label}, from box {rooms[0].Box + 1} slot {rooms[0].Slot + 1}.";
+        if (items.Count == 1) return new TransferPreviewOutcome(true, message, previews[0]);
+
+        var illegal = previews.Count(p => p.Legality == TransferLegality.Illegal);
+        var legality = illegal > 0 ? TransferLegality.Illegal
+            : previews.Any(p => p.Legality == TransferLegality.Unknown) ? TransferLegality.Unknown : TransferLegality.Legal;
+        return new TransferPreviewOutcome(true, message, new TransferPreview(
+            Gather(items, previews, p => p.Changes), legality,
+            illegal > 0 ? [$"{illegal} of {items.Count} would likely be flagged as illegal."] : previews[0].LegalityLines,
+            Gather(items, previews, p => p.Warnings), previews.Any(p => p.Backwards)));
+    }
+
+    /// <summary>The distinct lines of a batch, rarest first (what concerns one Pokémon is what the
+    /// player most needs to see), each naming the Pokémon it is about.</summary>
+    private static IReadOnlyList<string> Gather(IReadOnlyList<TransferItem> items, List<TransferPreview> previews, Func<TransferPreview, IReadOnlyList<string>> lines) =>
+    [
+        .. previews.SelectMany((preview, i) => lines(preview).Distinct().Select(line => (Line: line, items[i].Nickname)))
+            .GroupBy(x => x.Line).OrderBy(g => g.Count())
+            .Select(g => g.Count() == items.Count ? $"All {items.Count}: {g.Key}"
+                : $"{string.Join(", ", g.Take(3).Select(x => x.Nickname))}{(g.Count() > 3 ? $" and {g.Count() - 3} more" : "")}: {g.Key}"),
+    ];
 
     private TransferLegality AnalyzeLegality(SaveEngineSession session, int box, int slot, out IReadOnlyList<string> lines)
     {
@@ -105,12 +169,12 @@ public sealed class TransferPreviewService
         {
             // Analysis is best-effort by contract: a verdict we cannot compute is
             // reported as unknown, never guessed.
-            lines = ["Legality analysis failed for this entity."];
+            lines = ["PKForge could not check this Pokémon's legality."];
             return TransferLegality.Unknown;
         }
     }
 
-    private IEnumerable<string> Diff(PKM before, PKM after)
+    private IEnumerable<string> Diff(PKM before, PKM after, bool fromHack)
     {
         var crossGen = before.Format != after.Format;
         if (before.IsEgg && !after.IsEgg)
@@ -136,7 +200,7 @@ public sealed class TransferPreviewService
         if (before.PID != after.PID)
         {
             yield return before.Format <= 2
-                ? $"PID created: {after.PID:X8} (Gen 1-2 Pokémon have no PID; the modern format needs a new identity)."
+                ? $"PID created: {after.PID:X8} (Gen 1-2 Pokémon have none)."
                 : $"PID regenerated: {before.PID:X8} → {after.PID:X8} (old games track nature/gender/ability in the PID).";
         }
         else if (before.EncryptionConstant != after.EncryptionConstant)
@@ -158,7 +222,7 @@ public sealed class TransferPreviewService
         foreach (var line in DiffHeldItem(before, after, crossGen))
             yield return line;
 
-        if (ChangedLocation(before, after, egg: false))
+        if (!fromHack && ChangedLocation(before, after, egg: false)) // a hack's own places mean nothing here, and the warnings say so
             yield return $"Met location: {LocationName(before, egg: false)} → {LocationName(after, egg: false)}.";
         if (ChangedLocation(before, after, egg: true))
             yield return $"Egg location: {LocationName(before, egg: true)} → {LocationName(after, egg: true)}.";
@@ -179,7 +243,7 @@ public sealed class TransferPreviewService
         if (before.OriginalTrainerGender != after.OriginalTrainerGender)
             yield return $"Original trainer gender: {GenderName(before.OriginalTrainerGender)} → {GenderName(after.OriginalTrainerGender)}.";
         if (before.TID16 != after.TID16 || before.SID16 != after.SID16)
-            yield return $"Original trainer ID: {before.TID16}/{before.SID16} → {after.TID16}/{after.SID16}.";
+            yield return $"Original trainer ID: {Ids(before)} → {Ids(after)}.";
 
         foreach (var line in DiffRibbons(before, after))
             yield return line;
@@ -259,6 +323,8 @@ public sealed class TransferPreviewService
     private string AbilityName(int ability) => ability >= 0 && ability < _strings.abilitylist.Length ? _strings.abilitylist[ability] : "none";
     private string NatureName(Nature nature) => (int)nature < _strings.natures.Length ? _strings.natures[(int)nature] : nature.ToString();
     private string BallName(int ball, int format) => ball > 0 && ball < _strings.balllist.Length ? _strings.balllist[ball] : (format <= 2 ? "Poké Ball" : $"#{ball}");
+    private static TrainerIds Ids(PKM pk) => new(pk.TID16, pk.SID16, pk.TrainerIDDisplayFormat == TrainerIDFormat.SixDigit);
+
     private static string GenderName(int gender) => (uint)gender < GenderNames.Length ? GenderNames[gender] : $"#{gender}";
     private string ItemName(PKM entity)
     {
@@ -272,10 +338,13 @@ public sealed class TransferPreviewService
     private string LocationName(PKM entity, bool egg)
     {
         var id = egg ? entity.EggLocation : entity.MetLocation;
-        return GameInfo.GetLocationName(egg, id, entity.Format, entity.Generation, entity.Version) is { Length: > 0 } name
+        return LocationNames.Of(entity, id, egg) is { Length: > 0 } name
             ? name
             : $"#{id}";
     }
+
+    /// <summary>Brilliant Diamond and Luminescent Platinum write "no egg" as 65535, every other game as 0.</summary>
+    private static ushort NoEgg(ushort id) => id == Locations.Default8bNone ? (ushort)0 : id;
 
     /// <summary>Location ids are renumbered between generations, so an unchanged id can
     /// still mean a different place; "no location" (0) on both sides is not a change.</summary>
@@ -283,6 +352,7 @@ public sealed class TransferPreviewService
     {
         var b = egg ? before.EggLocation : before.MetLocation;
         var a = egg ? after.EggLocation : after.MetLocation;
+        if (egg) (b, a) = (NoEgg(b), NoEgg(a));
         if (b != a)
             return true;
         if (b == 0)

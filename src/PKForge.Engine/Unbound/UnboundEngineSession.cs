@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using PKForge.Domain;
+using PKForge.Engine.RadicalRed;
 using PKHeX.Core;
 using static PKForge.Engine.Unbound.UnboundFormat;
 
@@ -19,10 +20,13 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
     private readonly byte[] _originalBytes;
     private readonly int[] _sections;
     private readonly byte[] _stream;
+    private readonly byte[] _blockBoxes;
+    private readonly int _presetWindow;
     private readonly string? _displayName;
     private bool _disposed;
 
     public const int Boxes = 25; // 0-18 stream, 19-23 fragmented, 24 preset
+    public const string SnapshotTag = "UNBOUND";
 
     public UnboundEngineSession(ReadOnlyMemory<byte> bytes, string? displayName = null)
     {
@@ -33,6 +37,18 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
             throw new InvalidDataException("These bytes are not a Pokémon Unbound save.");
         _sections = SectionOffsets(_data);
         _stream = ReadStream(_data, _sections);
+        _blockBoxes = new byte[BlockBoxCount * BoxStride];
+        CopyBlockBoxes(toFile: false);
+        // The preset box's section is checksummed over the window its stored value
+        // proves: CFRU's 0xF24 (sizeof SaveBlock2), else PUSE's 0xADC. A section that
+        // proves neither falls back to the engine's own window.
+        var preset = _sections[PresetSection];
+        var stored = BinaryPrimitives.ReadUInt16LittleEndian(_data.AsSpan(preset + 0xFF6));
+        _presetWindow = Checksum(_data.AsSpan(preset, PresetChecksumLength), PresetChecksumLength) == stored
+            ? PresetChecksumLength
+            : Checksum(_data.AsSpan(preset, PresetChecksumLengthPuse), PresetChecksumLengthPuse) == stored
+                ? PresetChecksumLengthPuse
+                : PresetChecksumLength;
         _displayName = displayName;
     }
 
@@ -63,12 +79,54 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
 
         var location = ResolveSlot(box, slot);
         if (location is null) return null;
-        return location.Value.Stream
-            ? new UnboundMon(_stream, location.Value.Offset, party: false)
-            : new UnboundMon(_data, location.Value.Offset, party: false);
+        return new UnboundMon(BufferOf(location.Value), location.Value.Offset, party: false);
     }
 
-    private readonly record struct SlotLocation(bool Stream, int Offset);
+    private enum SlotStore { Stream, File, Block }
+
+    private readonly record struct SlotLocation(SlotStore Store, int Offset);
+
+    private byte[] BufferOf(SlotLocation location) => location.Store switch
+    {
+        SlotStore.Stream => _stream,
+        SlotStore.Block => _blockBoxes,
+        _ => _data,
+    };
+
+    // ── Save-block boxes 22-23 ──
+    // Two 1740-byte boxes at SaveBlock1 0x1F08..0x2CA0, carried by sections 2-3 at 0xFF0
+    // bytes each (the GS Chronicles layout of the same CFRU engine): box 22 starts at
+    // section 2 +0xF18, its slot 3 straddles into section 3, and box 23 starts at
+    // section 3 +0x5F4. Both sections are checksummed over 0xFF0.
+    private const int BlockBoxCount = 2;
+    private const int BoxStride = 30 * PcMonSize;
+    private const int BlockBoxesOffset = 0x1F08;
+    private const int SaveBlock1Window = 0xFF0;
+
+    private IEnumerable<(int Section, int SectionOffset, int Length, int ImageOffset)> BlockBoxSegments()
+    {
+        var done = 0;
+        while (done < BlockBoxCount * BoxStride)
+        {
+            var blockOffset = BlockBoxesOffset + done;
+            var section = PartySection + blockOffset / SaveBlock1Window;
+            var sectionOffset = blockOffset % SaveBlock1Window;
+            var length = Math.Min(BlockBoxCount * BoxStride - done, SaveBlock1Window - sectionOffset);
+            yield return (section, sectionOffset, length, done);
+            done += length;
+        }
+    }
+
+    private void CopyBlockBoxes(bool toFile)
+    {
+        foreach (var (section, sectionOffset, length, imageOffset) in BlockBoxSegments())
+        {
+            var file = _data.AsSpan(_sections[section] + sectionOffset, length);
+            var image = _blockBoxes.AsSpan(imageOffset, length);
+            if (toFile) image.CopyTo(file);
+            else file.CopyTo(image);
+        }
+    }
 
     /// <summary>Physical location of a PC slot: the stream for boxes 1-19, PUSE's
     /// fragmented layouts for 20-24, and the preset box 26 in section 0.</summary>
@@ -78,31 +136,39 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
 
         if (box <= 18)
         {
-            var offset = (box * BoxSlotCount + slot) * PcMonSize;
-            return offset + PcMonSize <= _stream.Length ? new SlotLocation(true, offset) : null;
+            var offset = StreamBoxArea + (box * BoxSlotCount + slot) * PcMonSize;
+            return offset + PcMonSize <= _stream.Length ? new SlotLocation(SlotStore.Stream, offset) : null;
         }
 
         return box switch
         {
-            19 => slot <= 20 ? new SlotLocation(false, 0x1EB0C + slot * PcMonSize) : null,
-            20 => new SlotLocation(false, 0x1F1E8 + slot * PcMonSize),
-            21 => new SlotLocation(false, 0x1F8B4 + slot * PcMonSize),
-            22 => slot <= 3
-                ? new SlotLocation(false, _sections[2] + 0x0F18 + slot * PcMonSize)
-                : new SlotLocation(false, _sections[3] + 0x0010 + (slot - 4) * PcMonSize),
-            23 => new SlotLocation(false, _sections[3] + 0x05F4 + slot * PcMonSize),
-            _ => new SlotLocation(false, _sections[PresetSection] + PresetOffset + slot * PcMonSize),
+            19 => slot <= 20 ? new SlotLocation(SlotStore.File, 0x1EB0C + slot * PcMonSize) : null,
+            20 => new SlotLocation(SlotStore.File, 0x1F1E8 + slot * PcMonSize),
+            21 => new SlotLocation(SlotStore.File, 0x1F8B4 + slot * PcMonSize),
+            22 or 23 => new SlotLocation(SlotStore.Block, (box - 22) * BoxStride + slot * PcMonSize),
+            _ => new SlotLocation(SlotStore.File, _sections[PresetSection] + PresetOffset + slot * PcMonSize),
         };
     }
 
     private void CommitPc(SlotLocation? location)
     {
         if (location is not { } where) return;
-        if (where.Stream)
-            WriteStream(_data, _sections, _stream);
-        else if (where.Offset >= _sections[PresetSection] && where.Offset < _sections[PresetSection] + SectorSize)
-            WriteChecksum(_data, _sections[PresetSection], PresetChecksumLength);
-        // Fragmented boxes live in areas the game does not checksum-verify on load.
+        switch (where.Store)
+        {
+            case SlotStore.Stream:
+                WriteStream(_data, _sections, _stream);
+                break;
+            case SlotStore.Block:
+                CopyBlockBoxes(toFile: true);
+                foreach (var section in BlockBoxSegments().Select(segment => segment.Section).Distinct())
+                    WriteChecksum(_data, _sections[section], SaveBlock1Window);
+                break;
+            default:
+                if (where.Offset >= _sections[PresetSection] && where.Offset < _sections[PresetSection] + SectorSize)
+                    WriteChecksum(_data, _sections[PresetSection], _presetWindow);
+                // Boxes 19-21 live in the raw sector-30/31 region, which carries no checksum.
+                break;
+        }
     }
 
     private void CommitParty()
@@ -162,16 +228,19 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
             UnboundData.GenderOf(mon.Pid, species),
             mon.Friendship,
             mon.PartyStats ?? UnboundData.ComputeStats(mon),
-            mon.CurrentHp);
+            mon.CurrentHp,
+            MoveNames: HackNames.UnmappedMoves(moves, UnboundData.MoveToNational, UnboundData.MoveName));
 
         static EntityDetail Empty(int box, int slot) => new(box, slot, true, 0, string.Empty, 0, string.Empty, 0, 0, 0, 0, 0, 0, 0, 0, [0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0], false, 0, string.Empty);
     }
 
     public void ApplyEdit(int box, int slot, EntityEdit edit)
     {
+        edit = NameCharset.FitGen3Edit(edit); // charset first: a name the game cannot hold is refused, not emptied
         var mon = TryMon(box, slot) ?? throw new InvalidOperationException("Cannot edit an empty slot.");
         var location = box == -1 ? null : ResolveSlot(box, slot);
         var before = mon.Buffer.AsSpan(mon.Offset, mon.Size).ToArray();
+        var statsBefore = mon.Party ? UnboundData.ComputeStats(mon) : null;
 
         // Edits arrive in PKHeX ids (the editor echoes every field it was shown), so a
         // field only writes when it differs from the bridged current value, and then
@@ -228,6 +297,10 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
         // party mirrors the live sector over the rotating backup copy, rewriting the file.
         if (mon.Buffer.AsSpan(mon.Offset, mon.Size).SequenceEqual(before))
             return;
+        // The party's stored stats follow a species, nature, IV or EV edit, as they follow a
+        // level edit: the game shows and battles with the stored ones.
+        if (statsBefore is not null && !UnboundData.ComputeStats(mon).SequenceEqual(statsBefore))
+            RecomputePartyStats(mon);
         if (box == -1) CommitParty();
         else CommitPc(location);
     }
@@ -251,11 +324,14 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
         }
     }
 
+    /// <summary>Where the party tail keeps each stat, in app order: Spe sits before SpA and SpD.</summary>
+    private static readonly int[] PartyStatOffsets = [0x58, 0x5A, 0x5C, 0x60, 0x62, 0x5E];
+
     private void RecomputePartyStats(UnboundMon mon)
     {
         var stats = UnboundData.ComputeStats(mon);
         for (var i = 0; i < 6; i++)
-            BinaryPrimitives.WriteUInt16LittleEndian(mon.Buffer.AsSpan(mon.Offset + 0x58 + i * 2), (ushort)stats[i]);
+            BinaryPrimitives.WriteUInt16LittleEndian(mon.Buffer.AsSpan(mon.Offset + PartyStatOffsets[i]), (ushort)stats[i]);
         var current = Math.Min(mon.CurrentHp, stats[0]);
         BinaryPrimitives.WriteUInt16LittleEndian(mon.Buffer.AsSpan(mon.Offset + 0x56), (ushort)current);
     }
@@ -282,42 +358,9 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
     /// </summary>
     internal static void RerollPid(UnboundMon mon, int? nature = null, bool? shiny = null, int? gender = null, int? abilitySlot = null)
     {
-        var targetNature = nature is >= 0 and < 25 ? nature.Value : mon.Nature;
-        var wantShiny = shiny ?? mon.IsShiny;
-        var threshold = UnboundData.GenderThreshold(mon.Species);
-        var targetGender = gender ?? UnboundData.GenderOf(mon.Pid, mon.Species);
-        var keepAbility = !mon.HiddenAbility;
-        var targetAbilityBit = abilitySlot is { } slot ? (uint)(slot & 1) : mon.Pid & 1;
-        var otid = mon.Otid;
-        var rnd = Random.Shared;
-
-        for (var attempt = 0; attempt < 100_000; attempt++)
-        {
-            var low = (byte)rnd.Next(256);
-            if (threshold is not (0 or 254 or 255))
-            {
-                var isFemale = low < threshold;
-                if (isFemale != (targetGender == 1)) continue;
-            }
-            if (keepAbility && (low & 1) != targetAbilityBit) continue;
-
-            var free = (byte)rnd.Next(256);
-            var variant = (byte)rnd.Next(16); // PID bit 0 comes from the low byte, not here
-            var partial = (int)(otid & 0xFFFF) ^ (int)(otid >> 16) ^ low ^ (free << 8);
-            int hi;
-            if (wantShiny)
-                hi = (partial & 0xFFF0) | (variant & 0x0F);
-            else
-                hi = ((partial ^ 0x0010) & 0xFFF0) | (variant & 0x0F);
-
-            var pid = (uint)hi << 16 | (uint)free << 8 | low;
-            if (pid % 25 != (uint)targetNature) continue;
-
-            mon.Pid = pid;
-            return;
-        }
-
-        throw new InvalidOperationException("Could not solve a matching personality for this Pokémon.");
+        var gendered = gender ?? UnboundData.GenderOf(mon.Pid, mon.Species);
+        mon.Pid = CfruPid.Solve(mon.Otid, nature is >= 0 and < 25 ? nature.Value : mon.Nature, shiny ?? mon.IsShiny,
+            UnboundData.GenderThreshold(mon.Species), gendered == 1, mon.HiddenAbility ? null : abilitySlot ?? (int)(mon.Pid & 1));
     }
 
     /// <summary>
@@ -363,6 +406,9 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
         mon.Pid = (uint)(species * 2654435761) & 0xFFFF_FFFF; // PUSE's deterministic starter personality
         mon.Otid = (uint)((trainer.SID << 16) | (trainer.TID & 0xFFFF));
         mon.Nickname = UnboundData.SpeciesName(species);
+        scratch[0x12] = 2; // English
+        scratch[0x13] = 2; // hasSpecies
+        scratch[0x25] = 70; // base friendship: the compact record carries it into the party
         mon.Moves = [.. nationalMoves.Where(move => move > 0).Select(UnboundData.MoveFromNational).Where(move => move > 0).Take(4)];
         mon.IVs = [31, 31, 31, 31, 31, 31];
         mon.Ball = ball is { } wanted && UnboundMon.TryStoreBall(wanted, out var cfru) ? cfru : 3;
@@ -387,9 +433,7 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
             var location = ResolveSlot(box, slot);
             if (location is null)
                 return new GenerationOutcome(false, "That slot does not exist in this box.");
-            var destination = location.Value.Stream
-                ? new UnboundMon(_stream, location.Value.Offset, party: false)
-                : new UnboundMon(_data, location.Value.Offset, party: false);
+            var destination = new UnboundMon(BufferOf(location.Value), location.Value.Offset, party: false);
             CopyBetween(mon, destination);
             CommitPc(location);
         }
@@ -414,7 +458,7 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
         {
             location = ResolveSlot(toBox, toSlot);
             if (location is null) return false;
-            target = new UnboundMon(location.Value.Stream ? _stream : _data, location.Value.Offset, party: false);
+            target = new UnboundMon(BufferOf(location.Value), location.Value.Offset, party: false);
             if (target.Species != 0) return false;
         }
         if (source.Party == target.Party)
@@ -439,26 +483,45 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
         source.Buffer.AsSpan(source.Offset, source.Size).CopyTo(sourceBytes);
         var sourceView = new UnboundMon(sourceBytes, 0, source.Party);
 
+        if (fromBox == -1 && toBox == -1 && (uint)toSlot < (uint)PartyCount)
+        {
+            // Inside the party, onto another Pokémon: the two swap places, as in the games.
+            var from = _data.AsSpan(PartyBase + PartyOffset + fromSlot * PartyMonSize, PartyMonSize);
+            var to = _data.AsSpan(PartyBase + PartyOffset + toSlot * PartyMonSize, PartyMonSize);
+            var held = from.ToArray();
+            to.CopyTo(from);
+            held.CopyTo(to);
+            CommitParty();
+            return;
+        }
+
         if (toBox == -1)
         {
             // Moving into the party appends, exactly like the games.
             if (PartyCount >= 6) throw new InvalidOperationException("The party is full.");
+            // An empty or unreadable box slot has no party form to build.
+            if (fromBox != -1 && !source.CanEnterParty)
+                throw new InvalidOperationException("That box slot holds no Pokémon that can join the party.");
             var party = new UnboundMon(_data, PartyBase + PartyOffset + PartyCount * PartyMonSize, party: true);
             CopyBetween(sourceView, party);
             BinaryPrimitives.WriteUInt32LittleEndian(_data.AsSpan(PartyBase + PartyCountOffset), (uint)(PartyCount + 1));
             if (fromBox == -1) CompactPartyFrom(fromSlot); // party-to-party: reorder in place
             else ClearSlot(fromBox, fromSlot);
             CommitParty();
+            // The box slot it left is written too, or the file keeps it in both places.
+            if (fromBox != -1) CommitPc(ResolveSlot(fromBox, fromSlot));
             return;
         }
 
         var target = ResolveSlot(toBox, toSlot) ?? throw new InvalidOperationException("The destination slot does not exist.");
-        var destination = target.Stream
-            ? new UnboundMon(_stream, target.Offset, party: false)
-            : new UnboundMon(_data, target.Offset, party: false);
+        var destination = new UnboundMon(BufferOf(target), target.Offset, party: false);
         var destinationBytes = new byte[destination.Size];
         destination.Buffer.AsSpan(destination.Offset, destination.Size).CopyTo(destinationBytes);
-        var occupied = destination.LooksValid;
+        // Any non-empty occupant is a Pokémon to keep: LooksValid rejects EXP 0, which a
+        // level-1 Pokémon stores, and treating it as empty overwrote it.
+        var occupied = !destination.IsEmpty;
+        if (source.Party && occupied && !destination.CanEnterParty)
+            throw new InvalidOperationException("The Pokémon in that box slot cannot be read, so it cannot swap into the party.");
 
         // The source lands in the destination (converting formats when crossing the
         // party/PC boundary); the previous occupant, if any, lands back in the source.
@@ -501,6 +564,9 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
     {
         if (box == -1)
         {
+            // An empty party slot has nothing to release: compacting from it would remove
+            // the last real member, or write a count of 0xFFFFFFFF on an empty party.
+            if ((uint)slot >= (uint)PartyCount) return;
             CompactPartyFrom(slot);
             CommitParty();
             return;
@@ -518,28 +584,27 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
         }
         var location = ResolveSlot(box, slot);
         if (location is null) return;
-        var buffer = location.Value.Stream ? _stream : _data;
-        buffer.AsSpan(location.Value.Offset, PcMonSize).Clear();
+        BufferOf(location.Value).AsSpan(location.Value.Offset, PcMonSize).Clear();
     }
 
     public bool ImportSlot(int box, int slot, byte[] fileBytes, string? format = null)
     {
-        var entity = EntityFormat.GetFromBytes(fileBytes);
+        if (CfruEntity.Recognize(format, fileBytes) is { } hack)
+            return CfruEntity.Arrive(fileBytes, hack, CfruEntity.Unbound, out _) is { } record && ImportOwn(box, slot, record);
+        var entity = EntityBytes.Parse(fileBytes, format);
         if (entity is null || entity.Species == 0) return false;
-        if (entity is not PK3)
-        {
-            var converted = EntityConverter.ConvertToType(entity, typeof(PK3), out _) as PK3;
-            if (converted is null) return false;
-            entity = converted;
-        }
-        var pk3 = (PK3)entity;
+        if (CfruPk3.Source(entity) is not { } pkm) return false;
+        if (Landing(pkm, out _) is not { } ids) return false;
 
         if (box == -1)
         {
             if (PartyCount >= 6) return false;
-            var party = new UnboundMon(_data, PartyBase + PartyOffset + PartyCount * PartyMonSize, party: true);
-            _data.AsSpan(party.Offset, PartyMonSize).Clear();
-            FromPk3(pk3, party);
+            // Built as a box record first, then withdrawn like the game does: the party
+            // tail (level, stats, current HP, PP) is computed, never left at zero.
+            var boxed = new UnboundMon(new byte[PcMonSize], 0, party: false);
+            FromPkm(pkm, ids, boxed);
+            boxed.Buffer[0x25] = 70; // base friendship, as a party import always had
+            Withdraw(boxed.Buffer, new UnboundMon(_data, PartyBase + PartyOffset + PartyCount * PartyMonSize, party: true));
             BinaryPrimitives.WriteUInt32LittleEndian(_data.AsSpan(PartyBase + PartyCountOffset), (uint)(PartyCount + 1));
             CommitParty();
             return true;
@@ -547,62 +612,109 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
 
         var location = ResolveSlot(box, slot);
         if (location is null) return false;
-        var target = location.Value.Stream
-            ? new UnboundMon(_stream, location.Value.Offset, party: false)
-            : new UnboundMon(_data, location.Value.Offset, party: false);
+        var target = new UnboundMon(BufferOf(location.Value), location.Value.Offset, party: false);
         target.Buffer.AsSpan(target.Offset, PcMonSize).Clear();
-        FromPk3(pk3, target);
+        FromPkm(pkm, ids, target);
         CommitPc(location);
         return true;
     }
 
-    /// <summary>Copies a mon between slots of either format; crossing into the party
-    /// rebuilds the computed tail (level, stats, HP), the compact form drops nothing.</summary>
+    /// <summary>Copies a mon between slots exactly as the game moves it: the same form
+    /// takes every byte, a box takes the compact record (<see cref="CfruEntity.Compact"/>),
+    /// and the party rebuilds the computed tail like a withdrawal.</summary>
     private void CopyBetween(UnboundMon source, UnboundMon target)
     {
-        target.Buffer.AsSpan(target.Offset, target.Size).Clear();
-        target.Species = source.Species;
-        target.HeldItem = source.HeldItem;
-        target.Experience = source.Experience;
-        target.Pid = source.Pid;
-        target.Otid = source.Otid;
-        target.Nickname = source.Nickname;
-        target.Moves = source.Moves;
-        target.IVs = source.IVs;
-        target.EVs = source.EVs;
-        target.Ball = source.Ball;
-        target.HiddenAbility = source.HiddenAbility;
-        WriteOtName(target, source.OriginalTrainerName);
-        if (target.Party)
-        {
-            target.Buffer[target.Offset + 0x29] = (byte)Math.Max(source.Friendship, 70);
-            target.Buffer[target.Offset + 0x54] = (byte)source.Level;
-            RecomputePartyStats(target);
-        }
+        var from = source.Buffer.AsSpan(source.Offset, source.Size);
+        if (source.Party == target.Party)
+            from.CopyTo(target.Buffer.AsSpan(target.Offset, target.Size));
+        else if (!target.Party)
+            CfruEntity.Compact(from).CopyTo(target.Buffer.AsSpan(target.Offset, PcMonSize));
+        else
+            Withdraw(from, target);
     }
 
-    private static void FromPk3(PK3 pk3, UnboundMon target)
+    /// <summary>A compact record into a party slot: every stored field, full PP
+    /// (<see cref="CfruEntity.Expand"/>), level from EXP, stats and full HP.</summary>
+    private void Withdraw(ReadOnlySpan<byte> compact, UnboundMon party)
     {
-        target.Species = UnboundData.SpeciesFromNational(pk3.Species);
-        target.HeldItem = UnboundData.ItemFromNational(ItemConverter.GetItemFuture3((ushort)pk3.HeldItem));
-        target.Experience = Math.Max(pk3.EXP, 1u);
-        target.Pid = pk3.PID;
-        target.Otid = pk3.ID32;
-        target.Nickname = pk3.Nickname.Length > 0 ? pk3.Nickname : UnboundData.SpeciesName(target.Species);
-        target.Moves = [UnboundData.MoveFromNational(pk3.Move1), UnboundData.MoveFromNational(pk3.Move2),
-            UnboundData.MoveFromNational(pk3.Move3), UnboundData.MoveFromNational(pk3.Move4)];
+        CfruEntity.Expand(compact, party.Buffer.AsSpan(party.Offset, PartyMonSize), UnboundData.MoveBasePp);
+        party.Buffer[party.Offset + 0x54] = (byte)UnboundData.LevelForExperience(party.Species, party.Experience);
+        RecomputePartyStats(party);
+        BinaryPrimitives.WriteUInt16LittleEndian(party.Buffer.AsSpan(party.Offset + 0x56), (ushort)party.PartyStats![0]);
+    }
+
+    /// <summary>The Unbound ids <paramref name="pkm"/> lands with, or null with the reason one
+    /// of its national ids has no counterpart in Unbound's tables.</summary>
+    internal static CfruPk3.Inbound? Landing(PKM pkm, out string? refusal, List<string>? adjustments = null) =>
+        CfruPk3.FromPkm(pkm, "Unbound", (national, form) => CfruForms.Find(CfruHack.Unbound, national, form),
+            UnboundData.MoveFromNational, UnboundData.ItemFromNational, CfruHack.UnboundAbilities,
+            ball => UnboundMon.TryStoreBall(ball, out var stored) ? stored : -1, out refusal, adjustments);
+
+    /// <summary>
+    /// Unbound reads nature, gender, shininess and ability slot from the PID alone. A
+    /// Generation 3 or 4 PID already says the same; a later one, or one whose parity picks the
+    /// other slot in Unbound's table, is solved again for what the Pokémon shows.
+    /// </summary>
+    private static void FitPid(PKM pkm, CfruPk3.Inbound ids, UnboundMon target)
+    {
+        var nature = (int)pkm.StatAlignment;
+        int? gender = pkm.Gender is 0 or 1 ? pkm.Gender : null;
+        if (target.Nature == nature && target.IsShiny == pkm.IsShiny
+            && (ids.AbilitySlot is not { } slot || (target.Pid & 1) == slot)
+            && (gender is null || UnboundData.GenderOf(target.Pid, target.Species) == gender))
+            return;
+        RerollPid(target, nature, pkm.IsShiny, gender, ids.AbilitySlot);
+    }
+
+    private static void FromPkm(PKM pkm, CfruPk3.Inbound ids, UnboundMon target)
+    {
+        target.Species = ids.Species;
+        target.HeldItem = ids.HeldItem;
+        // Unbound grows a few lines on another curve (Larvitar, Gible, Beldum): the level stays, not the EXP.
+        target.Experience = Math.Max(1, UnboundData.LevelForExperience(ids.Species, pkm.EXP) == pkm.CurrentLevel ? pkm.EXP
+            : UnboundData.ExperienceAtLevel(UnboundData.GrowthRateFor(ids.Species), pkm.CurrentLevel));
+        target.Pid = pkm.PID;
+        target.Otid = pkm.ID32;
+        target.Nickname = pkm.Nickname.Length > 0 ? pkm.Nickname : UnboundData.SpeciesName(target.Species);
+        target.Moves = ids.Moves;
         Span<int> ivs = stackalloc int[6]; // PKHeX order: HP, Atk, Def, Spe, SpA, SpD
-        pk3.GetIVs(ivs);
+        pkm.GetIVs(ivs);
         target.IVs = [ivs[0], ivs[1], ivs[2], ivs[4], ivs[5], ivs[3]]; // -> app order HP, Atk, Def, SpA, SpD, Spe
-        target.EVs = [pk3.EV_HP, pk3.EV_ATK, pk3.EV_DEF, pk3.EV_SPA, pk3.EV_SPD, pk3.EV_SPE];
-        target.Ball = 3;
-        target.HiddenAbility = false;
-        WriteOtName(target, pk3.OriginalTrainerName);
+        target.EVs = [pkm.EV_HP, pkm.EV_ATK, pkm.EV_DEF, pkm.EV_SPA, pkm.EV_SPD, pkm.EV_SPE];
+        target.Ball = ids.Ball;
+        target.HiddenAbility = ids.HiddenAbility;
+        target.Buffer[target.Offset + 0x12] = (byte)Math.Clamp(pkm.Language, 1, 5);
+        target.Buffer[target.Offset + 0x13] = 2; // hasSpecies, as the game sets it
+        WriteOtName(target, pkm.OriginalTrainerName);
+        FitPid(pkm, ids, target);
         if (target.Party)
         {
             target.Buffer[target.Offset + 0x29] = 70;
             target.Buffer[target.Offset + 0x54] = (byte)target.Level;
         }
+    }
+
+    /// <summary>Lands this game's own export (<see cref="CfruEntity"/>) as it is: a box
+    /// takes the compact record verbatim, the party rebuilds its tail like a withdrawal.</summary>
+    private bool ImportOwn(int box, int slot, byte[] compact)
+    {
+        if (compact.Length != PcMonSize) return false;
+        if (!new UnboundMon(compact.ToArray(), 0, party: false).LooksValid) return false;
+
+        if (box == -1)
+        {
+            if (PartyCount >= 6) return false;
+            Withdraw(compact, new UnboundMon(_data, PartyBase + PartyOffset + PartyCount * PartyMonSize, party: true));
+            BinaryPrimitives.WriteUInt32LittleEndian(_data.AsSpan(PartyBase + PartyCountOffset), (uint)(PartyCount + 1));
+            CommitParty();
+            return true;
+        }
+
+        var location = ResolveSlot(box, slot);
+        if (location is null) return false;
+        compact.CopyTo(BufferOf(location.Value).AsSpan(location.Value.Offset, PcMonSize));
+        CommitPc(location);
+        return true;
     }
 
     public SlotExport ExportSlot(int box, int slot)
@@ -611,30 +723,44 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
         if (mon is null || !mon.LooksValid)
             throw new InvalidOperationException("That slot is empty.");
 
-        var pk3 = new PK3
-        {
-            Species = (ushort)UnboundData.NationalIdOf(mon.Species),
-            PID = mon.Pid,
-            ID32 = mon.Otid,
-            Nickname = mon.Nickname,
-            IsNicknamed = true,
-            HeldItem = ItemConverter.GetItemOld3((ushort)UnboundData.ItemToNational(mon.HeldItem)),
-            EXP = mon.Experience,
-            Move1 = (ushort)UnboundData.MoveToNational(mon.Moves[0]),
-            Move2 = (ushort)UnboundData.MoveToNational(mon.Moves[1]),
-            Move3 = (ushort)UnboundData.MoveToNational(mon.Moves[2]),
-            Move4 = (ushort)UnboundData.MoveToNational(mon.Moves[3]),
-            OriginalTrainerName = mon.OriginalTrainerName,
-            Language = (int)LanguageID.English,
-            Version = GameVersion.FR,
-        };
+        // The compact record the game boxes, so the Bank holds every byte the game does.
+        var bytes = mon.Party
+            ? CfruEntity.Compact(mon.Buffer.AsSpan(mon.Offset, PartyMonSize))
+            : mon.Buffer.AsSpan(mon.Offset, PcMonSize).ToArray();
+        return new SlotExport(bytes, $"{UnboundData.SpeciesName(mon.Species)}.pk3ub", CfruEntity.Unbound);
+    }
+
+    /// <summary>The Bank's facts for an exported mon, read through Unbound's tables.</summary>
+    internal static BankEntryInfo Describe(UnboundMon mon, string sourceName) =>
+        new(UnboundData.NationalIdOf(mon.Species), 0, mon.IsShiny, mon.Nickname, mon.Level, 3, sourceName,
+            CfruEntity.Unbound, HeldItemId(mon), default(SpriteTraits));
+
+    /// <summary>The PK3 another game imports: every id bridged to its national twin through
+    /// Unbound's tables, none of the CFRU-only fields (only Unbound itself reads the exact
+    /// record). Null with the reason when an id has no Generation 3 counterpart.</summary>
+    internal static PK3? ToPk3(UnboundMon mon, out string? refusal, List<string>? adjustments = null)
+    {
+        var national = UnboundData.NationalIdOf(mon.Species);
+        var pk3 = CfruPk3.ToPk3(new CfruPk3.Outbound(
+            UnboundData.SpeciesName(mon.Species), national, UnboundData.SpeciesFromNational(national) == mon.Species, mon.Pid,
+            [.. mon.Moves.Select(move => (move, UnboundData.MoveToNational(move), UnboundData.MoveName(move)))],
+            mon.HeldItem, UnboundData.ItemToNational(mon.HeldItem), UnboundData.ItemName(mon.HeldItem),
+            mon.HiddenAbility, UnboundData.AbilityToNational(UnboundData.ActiveAbility(mon)), mon.DisplayBall), out refusal, adjustments);
+        if (pk3 is null) return null;
+        pk3.ID32 = mon.Otid;
+        pk3.Nickname = mon.Nickname;
+        pk3.IsNicknamed = true;
+        pk3.EXP = mon.Experience;
+        if (pk3.CurrentLevel != mon.Level) pk3.CurrentLevel = (byte)mon.Level; // a line Unbound grows on another curve
+        pk3.OriginalTrainerName = mon.OriginalTrainerName;
+        pk3.Language = (int)LanguageID.English;
+        if (!CfruTraveler.IsNicknamed(mon.Nickname, UnboundData.SpeciesName(mon.Species), national)) pk3.ClearNickname();
+        pk3.Version = GameVersion.FR;
         var ivs = mon.IVs;
         pk3.SetIVs([ivs[0], ivs[1], ivs[2], ivs[5], ivs[3], ivs[4]]); // storage -> PKHeX order
-        pk3.SetEVs([mon.EVs[0], mon.EVs[1], mon.EVs[2], mon.EVs[5], mon.EVs[4], mon.EVs[3]]);
+        pk3.SetEVs([mon.EVs[0], mon.EVs[1], mon.EVs[2], mon.EVs[5], mon.EVs[3], mon.EVs[4]]);
         pk3.RefreshChecksum();
-        var bytes = new byte[pk3.SIZE_PARTY];
-        pk3.WriteDecryptedDataParty(bytes);
-        return new SlotExport(bytes, $"{UnboundData.SpeciesName(mon.Species)}.pk3");
+        return pk3;
     }
 
     /// <summary>The grid's held-item flag: the bridged national id, or -1 when the ROM item has
@@ -650,17 +776,17 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
         {
             var mon = TryMon(box, slot);
             slots.Add(mon is { LooksValid: true } valid
-                ? new SlotSummary(box, slot, UnboundData.NationalIdOf(valid.Species), valid.Nickname, valid.IsShiny, true, HeldItem: HeldItemId(valid))
+                ? new SlotSummary(box, slot, UnboundData.NationalIdOf(valid.Species), valid.Nickname, valid.IsShiny, true, IsEgg: valid.IsEgg, HeldItem: HeldItemId(valid))
                 : new SlotSummary(box, slot, null, null, false, true));
         }
         for (var slot = 0; slot < 6; slot++)
         {
             var mon = TryMon(-1, slot);
             slots.Add(mon is { LooksValid: true } valid
-                ? new SlotSummary(-1, slot, UnboundData.NationalIdOf(valid.Species), valid.Nickname, valid.IsShiny, true, HeldItem: HeldItemId(valid))
+                ? new SlotSummary(-1, slot, UnboundData.NationalIdOf(valid.Species), valid.Nickname, valid.IsShiny, true, IsEgg: valid.IsEgg, HeldItem: HeldItemId(valid))
                 : new SlotSummary(-1, slot, null, null, false, true));
         }
-        return new SaveSnapshot("UNBOUND", 3, _originalBytes.ToArray(), slots, displayName);
+        return new SaveSnapshot(SnapshotTag, 3, _originalBytes.ToArray(), slots, displayName);
     }
 
     public ReadOnlyMemory<byte> Serialize()
@@ -669,6 +795,10 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
         // Every mutation commits to _data immediately; serialization is a plain copy.
         return SramPadding.Restore(_data, _originalBytes);
     }
+
+    public bool StoresAnyAbility => false;
+
+    public bool StoresMove(int move) => move == 0 || (move > 0 && UnboundData.MoveFromNational(move) > 0);
 
     public IReadOnlyList<int> GetAbilityChoices(int species, int form)
     {
@@ -687,8 +817,13 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
         var names = new string[730];
         for (var id = 0; id < names.Length; id++)
             names[id] = UnboundData.ItemName(id);
-        return names;
+        return HackNames.WithNoItem(names);
     }
+
+    private static readonly Lazy<string[]> HeldItemNames = new(() => HackNames.NationalItems(UnboundData.ItemFromNational));
+
+    /// <summary>Held items are bridged to PKHeX's ids (ReadEntity, slot summaries); the bag keeps the ROM's.</summary>
+    public IReadOnlyList<string> GetHeldItemNames() => HeldItemNames.Value;
 
     public IReadOnlyList<string> GetFormChoices(int species) => [""];
     public IReadOnlyList<int> GetSpeciesTypes(int species) => UnboundData.TypesOf(species);
@@ -758,6 +893,7 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
     public IReadOnlyList<int> GetMissingSpecies() => [];
     public DexEntryState GetDexEntry(int species) => new(false, false);
     public void SetDexEntry(int species, bool seen, bool caught) { }
+    public bool IsDexSpecies(int species) => species >= 1;
     public DexProgress GetDexProgress() => new(0, 0, 1);
     public void CompleteDex() => throw NotYet("The Unbound Pokédex editor");
     public IReadOnlyList<NuzlockeCatch> GetNuzlockeReport() => [];
@@ -783,6 +919,7 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
 
     public string GetBoxName(int box) => $"BOX {box + 1}";
 
+    public bool CanArrangeBoxes => false;
     public void SwapBoxes(int a, int b) => throw NotYet("Unbound box swapping");
     public void DeleteBox(int box) => throw NotYet("Unbound box management");
 
@@ -790,7 +927,7 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
     {
         for (var slot = 0; slot < BoxSlotCount; slot++)
             ClearSlot(box, slot);
-        CommitPc(box <= 18 ? new SlotLocation(true, 0) : ResolveSlot(box, 0));
+        CommitPc(ResolveSlot(box, 0));
     }
 
     public TrainerInfo GetTrainer()
@@ -826,7 +963,7 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
         return new GenerationOutcome(true, $"{mon.Nickname} now belongs to {name}.");
     }
 
-    // ── Bag (ground truth: PUSE's pocket map plus the owner's save) ──
+    // ── Bag (ground truth: PUSE's pocket map plus a real save) ──
     // The Items pocket lives in SECTION 13 at +0xAD8 in every rotating copy; balls,
     // TMs, and berries live at fixed offsets in the 0x1E000-area sector. Entries are
     // 4-byte slots (item u16, count u16) terminated by a zero id. Section 13's
@@ -839,7 +976,10 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
     private const int ItemsPocketCapacity = 100;
     private const int BallPocketCapacity = 50;
     private const int TmPocketCapacity = 128;
-    private const int BerryPocketCapacity = 100;
+    // 75, as in the CFRU engine (Radical Red's Berries pocket at the same offset): the
+    // 100 slots once assumed reach 0x1E774, and 0x1E710.. holds other state (the real
+    // save stores 0x0002 at 0x1E712), which every berry edit then zeroed.
+    private const int BerryPocketCapacity = 75;
 
     private readonly record struct BagLayout(string Name, int ReadOffset, int[] WriteOffsets, int Capacity);
 
@@ -891,6 +1031,17 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
             return 0;
 
         var items = ReadPouch(layout);
+        // The run is rewritten from what was read. An item-shaped entry past the readable
+        // prefix would be erased by that rewrite, so the edit is refused instead.
+        var readable = items.Count;
+        for (var slot = readable; slot < layout.Capacity; slot++)
+        {
+            var offset = layout.ReadOffset + slot * 4;
+            if (BinaryPrimitives.ReadUInt16LittleEndian(_data.AsSpan(offset)) != 0
+                && BinaryPrimitives.ReadUInt16LittleEndian(_data.AsSpan(offset + 2)) != 0)
+                throw new InvalidOperationException(
+                    $"The {layout.Name} pocket holds an entry PKForge cannot read; editing it would erase the entries after it.");
+        }
         var index = items.FindIndex(item => item.Id == itemId);
         if (count <= 0)
         {
@@ -915,13 +1066,23 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
                     items[i] = new BagItem(itemId, 1);
         }
 
-        // Rebuild the pocket run and write it to every mirror.
-        var run = new byte[layout.Capacity * 4];
-        for (var i = 0; i < items.Count; i++)
+        // Rebuild the list (entries, then the slot a removal freed) in the live copy,
+        // leaving the slack past it as found, then give every mirror the live run.
+        var listed = Math.Max(items.Count, readable);
+        for (var i = 0; i < listed; i++)
         {
-            BinaryPrimitives.WriteUInt16LittleEndian(run.AsSpan(i * 4), (ushort)items[i].Id);
-            BinaryPrimitives.WriteUInt16LittleEndian(run.AsSpan(i * 4 + 2), (ushort)items[i].Count);
+            var entry = _data.AsSpan(layout.ReadOffset + i * 4, 4);
+            if (i < items.Count)
+            {
+                BinaryPrimitives.WriteUInt16LittleEndian(entry, (ushort)items[i].Id);
+                BinaryPrimitives.WriteUInt16LittleEndian(entry[2..], (ushort)items[i].Count);
+            }
+            else
+            {
+                entry.Clear();
+            }
         }
+        var run = _data.AsSpan(layout.ReadOffset, layout.Capacity * 4).ToArray();
 
         var sectors = new HashSet<int>();
         foreach (var offset in layout.WriteOffsets)
@@ -959,6 +1120,9 @@ internal sealed class UnboundEngineSession : ISaveEngineSession
     public DaycareWithdrawal WithdrawDaycareToFirstEmptyBox(int facility, int slot) => throw NotYet("The Unbound Day Care");
     public bool SupportsLegalFashionUnlock => false;
     public void UnlockAllLegalFashion() { }
+    public bool SupportsStylePoints => false;
+    public int GetStylePoints() => 0;
+    public void SetStylePoints(int value) { }
     public MysteryGiftInbox GetMysteryGiftInbox() => new(false, []);
     public TrainerRecordsInfo GetTrainerRecords() => new(false, []);
     public TrainerStats GetTrainerStats() => new(false, 0, 0, 0, false, 0, 0, false, 0, 0);

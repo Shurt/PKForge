@@ -9,6 +9,9 @@ public interface ISaveEngine
 
     /// <summary>Cheap metadata probe for detection listings; null when the bytes are not a save.</summary>
     SaveDescription? TryDescribe(ReadOnlyMemory<byte> bytes, string? displayName = null);
+    /// <summary>Why <see cref="TryDescribe"/> refused these bytes, in a few words for the scan
+    /// report ("never saved in game", "not a known save size"), or null when nothing specific is known.</summary>
+    string? DescribeRejection(ReadOnlyMemory<byte> bytes) => null;
 
     /// <summary>
     /// Describes loose .pk* bytes for a bank deposit; null when unrecognizable.
@@ -34,6 +37,14 @@ public interface ISaveEngine
     /// the identity is editable afterwards. Never serialized back to any file.
     /// </summary>
     ISaveEngineSession OpenBlankSession(int generation, string? displayName = null);
+
+    /// <summary>
+    /// The blank save of <paramref name="generation"/> whose game has this species and form:
+    /// Gen 8 is Sword/Shield, Brilliant Diamond/Shining Pearl and Legends: Arceus, so a
+    /// Hisuian form opens Legends: Arceus. The main game when it has them (or none does).
+    /// </summary>
+    ISaveEngineSession OpenBlankSessionFor(int generation, int species, int form, string? displayName = null) =>
+        OpenBlankSession(generation, displayName);
 
     /// <summary>
     /// Why these bytes are risky to write back with the layout they were opened as (e.g. a
@@ -78,7 +89,7 @@ public sealed record LayoutRisk(LayoutRiskKind Kind, string Reason)
 }
 
 /// <param name="Language">The cartridge language the save records ("FR"), when it records one reliably.</param>
-public sealed record SaveDescription(string GameName, int Generation, string TrainerName, string PlayTime, string? Language = null);
+public sealed record SaveDescription(string GameName, int Generation, string TrainerName, string PlayTime, string? Language = null, int? TrainerId = null);
 
 public interface IBackupService
 {
@@ -130,6 +141,14 @@ public interface ISaveSessionService
     /// half-way, so its partial edits can never ride along with the next write.
     /// </summary>
     void RevertToBaseline();
+
+    /// <summary>
+    /// True when the live session holds edits its file does not. Implementations compare it with
+    /// the file written the same way, not with the raw file: a Game Boy cartridge leaves stale
+    /// bytes after its lists that a write tidies, so an untouched save never equals its file.
+    /// </summary>
+    bool HasUnwrittenEdits() => Current is { } opened && CurrentSession is { } live
+        && !live.Serialize().Span.SequenceEqual(opened.Snapshot.OriginalBytes.Span);
 
     /// <summary>Drops the open save: nothing stale can be written back once the file changed underneath it.</summary>
     void Close();
@@ -205,12 +224,20 @@ public interface IBankService
     IReadOnlyList<BankEntry> GetAll();
     int BoxCount { get; }
     BankEntry Add(byte[] data, BankEntryInfo info);
+    /// <summary>
+    /// Deposits a whole batch in one index write, all or nothing: every placement is checked
+    /// before anything is written, and a failure anywhere (bytes or index) leaves the bank
+    /// exactly as it was. Deposits without a slot take the first free ones in order.
+    /// </summary>
+    IReadOnlyList<BankEntry> AddMany(IReadOnlyList<BankDeposit> deposits);
     byte[] GetData(Guid id);
     void Move(Guid id, int box, int slot);
     void Remove(Guid id);
     /// <summary>Removes every given entry in one index write (organizer releases); unknown ids
     /// are ignored. Returns how many were released.</summary>
     int RemoveMany(IReadOnlyList<Guid> ids);
+    /// <summary>Releases the entire transferred batch only if every original is unchanged and unlocked.</summary>
+    bool TryReleaseTransferred(IReadOnlyList<(Guid Id, byte[] Data)> originals);
     /// <summary>Replaces an entry's bytes and facts in place, keeping its id, box and slot (edit).</summary>
     void Replace(Guid id, byte[] data, BankEntryInfo info);
     /// <summary>Adds one more empty box.</summary>
@@ -239,7 +266,22 @@ public interface IBankService
     /// stored bytes never move. Returns how many entries actually changed slot.
     /// </summary>
     int Place(IReadOnlyList<(Guid Id, int Box, int Slot)> placements);
+    /// <summary>The boxes the user locked (see <see cref="BankBoxLocks"/>). Every write above
+    /// refuses to put an entry into, or take one out of, a locked box, and deposits without a
+    /// slot step over them; <see cref="Replace"/> (edit, evolve) still works in place.</summary>
+    IReadOnlySet<int> LockedBoxes { get; }
+    /// <summary>Locks or unlocks one box, persisted with the index.</summary>
+    void SetBoxLocked(int box, bool locked);
+    /// <summary>The box groups (see <see cref="BankBoxGroups"/>), stored in the index beside the
+    /// locks so they travel with the bank. They follow their boxes through <see cref="RemapBoxes"/>.</summary>
+    IReadOnlyList<BankBoxGroup> BoxGroups { get; }
+    /// <summary>Replaces every group in one index write; the list is normalized first.</summary>
+    void SetBoxGroups(IReadOnlyList<BankBoxGroup> groups);
 }
+
+/// <summary>One Pokémon for <see cref="IBankService.AddMany"/>; <paramref name="Box"/> and
+/// <paramref name="Slot"/> name an empty slot to land in, or are -1 for the first free one.</summary>
+public sealed record BankDeposit(byte[] Data, BankEntryInfo Info, int Box = -1, int Slot = -1);
 
 /// <summary>Descriptive facts captured at deposit time (display without parsing bytes).</summary>
 /// <param name="Format">

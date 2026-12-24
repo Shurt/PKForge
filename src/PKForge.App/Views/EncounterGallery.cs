@@ -270,7 +270,7 @@ public static class EncounterGallery
             var maxW = host.Width > 0 ? host.Width - 24 : 616;
             var maxH = host.Height > 0 ? host.Height - 16 : 344;
             _wall = new SKCanvasView { EnableTouchEvents = true, HorizontalOptions = LayoutOptions.Fill, VerticalOptions = LayoutOptions.Fill };
-            _wall.PaintSurface += Paint;
+            _wall.PaintSurface += PaintGuard.Wrap("EncounterGallery.Paint", Paint);
             _wall.Touch += Touch;
 
             var hero = new SKCanvasView { WidthRequest = 64, HeightRequest = 46, HorizontalOptions = LayoutOptions.Start };
@@ -518,7 +518,7 @@ public static class EncounterGallery
             _cardH = (float)Math.Clamp((bodyH - HeaderH - HeaderGap - Gap) / 2, 92, 118);
 
             _wall = new SKCanvasView { EnableTouchEvents = true, HorizontalOptions = LayoutOptions.Fill, VerticalOptions = LayoutOptions.Fill };
-            _wall.PaintSurface += Paint;
+            _wall.PaintSurface += PaintGuard.Wrap("EncounterGallery.Paint", Paint);
             _wall.Touch += Touch;
 
             var hero = new SKCanvasView { WidthRequest = 64, HeightRequest = 46, HorizontalOptions = LayoutOptions.Start };

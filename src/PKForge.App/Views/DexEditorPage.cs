@@ -3,6 +3,7 @@ using PKForge.App.Theme;
 using PKForge.App.ViewModels;
 using PKForge.Chrome;
 using PKForge.Domain;
+using PKForge.Engine;
 using SkiaSharp;
 using SkiaSharp.Views.Maui;
 using SkiaSharp.Views.Maui.Controls;
@@ -74,7 +75,7 @@ public sealed class DexEditorPage : IPadPagingHandler
         _cursorInfo = new Label { TextColor = UiTokens.Ink1, FontFamily = DsChrome.PixelFont, FontSize = UiTokens.TextBody };
 
         _canvas = new SKCanvasView { EnableTouchEvents = true, VerticalOptions = LayoutOptions.Fill };
-        _canvas.PaintSurface += Paint;
+        _canvas.PaintSurface += PaintGuard.Wrap("DexEditorPage.Paint", Paint);
         _canvas.Touch += Touch;
 
         View hints = Kit.WindowHints(
@@ -383,14 +384,39 @@ public sealed class DexEditorPage : IPadPagingHandler
             return;
         }
 
+        // Legends: Arceus keeps a research page per species; it is written right away, not staged.
+        const string Research = "Research tasks";
+        const string PerfectResearch = "Perfect all research";
+        var at = _page * PageSize + _cursor;
+        var underCursor = at >= 0 && at < _viewIds.Count ? _viewIds[at] : 0; // a search may match nothing
+        var hasResearch = LegendsResearchService.Supports(_session);
+        PadOption[] research = !hasResearch ? [] :
+        [
+            .. LegendsResearchService.GetSpecies(_session).Contains(underCursor)
+                ? [new PadOption(Research, IconPath: "pokedex", Detail: "Saved right away.")] : Array.Empty<PadOption>(),
+            new PadOption(PerfectResearch, IconPath: "selectall", Detail: "Saved right away."),
+        ];
         var choice = await PadMenu.ShowAsync(_host, "Dex actions", null,
+        [
             new PadOption("How to get this one", IconPath: "map"),
+            .. research,
             new PadOption("Mark everything seen", IconPath: "selectall"),
             new PadOption("Complete the Pokédex", IconPath: "pokedex"),
             new PadOption("Switch to living dex gaps", IconPath: "storage"),
-            new PadOption("Discard staged changes", IconPath: "clear"));
+            new PadOption("Discard staged changes", IconPath: "clear"),
+        ]);
         switch (choice)
         {
+            case Research:
+                if (await ResearchTasksEditor.ShowAsync(_host, _viewModel, _session, underCursor, _data.SpeciesNames[underCursor]))
+                    ReloadStates([underCursor]);
+                return;
+            case PerfectResearch:
+                if (await ResearchTasksEditor.PerfectAllAsync(_host, _viewModel))
+                    ReloadStates(_orderedIds);
+                return;
+            case "How to get this one" when underCursor == 0:
+                return;
             case "How to get this one":
                 await EncounterGallery.ShowForSpeciesAsync(_host, _viewModel, _session, IdAt(_page, _cursor), 0, () => _canvas.InvalidateSurface());
                 return;
@@ -409,6 +435,17 @@ public sealed class DexEditorPage : IPadPagingHandler
             case "Discard staged changes":
                 _staged.Clear();
                 break;
+        }
+        RefreshChrome();
+    }
+
+    /// <summary>Re-reads saved seen/caught after a write made outside the staging (research marks forms obtained).</summary>
+    private void ReloadStates(IReadOnlyList<int> species)
+    {
+        foreach (var id in species)
+        {
+            var state = _session.GetDexEntry(id);
+            _states[id] = (state.Seen, state.Caught);
         }
         RefreshChrome();
     }

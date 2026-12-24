@@ -460,7 +460,7 @@ public static class EventGallery
             var previewW = Math.Clamp(maxW * 0.38, 200, 250);
 
             _header = new SKCanvasView { HeightRequest = 32, InputTransparent = true };
-            _header.PaintSurface += PaintHeader;
+            _header.PaintSurface += PaintGuard.Wrap("EventGallery.PaintHeader", PaintHeader);
 
             _search = Kit.TextField();
             _search.Placeholder = "Search title, Pokémon, OT, move…";
@@ -470,15 +470,15 @@ public static class EventGallery
             _search.Completed += (_, _) => _search.Unfocus();
 
             _chips = new SKCanvasView { HeightRequest = 28, EnableTouchEvents = true };
-            _chips.PaintSurface += PaintChips;
+            _chips.PaintSurface += PaintGuard.Wrap("EventGallery.PaintChips", PaintChips);
             _chips.Touch += OnChipsTouch;
 
             _list = new SKCanvasView { EnableTouchEvents = true };
-            _list.PaintSurface += PaintList;
+            _list.PaintSurface += PaintGuard.Wrap("EventGallery.PaintList", PaintList);
             _list.Touch += OnListTouch;
 
             _preview = new SKCanvasView { EnableTouchEvents = true };
-            _preview.PaintSurface += PaintPreview;
+            _preview.PaintSurface += PaintGuard.Wrap("EventGallery.PaintPreview", PaintPreview);
             _preview.Touch += (_, args) =>
             {
                 args.Handled = true;
@@ -1239,9 +1239,9 @@ public static class EventGallery
             var maxH = host.Height > 0 ? host.Height - 16 : 344;
 
             _card = new SKCanvasView { InputTransparent = true };
-            _card.PaintSurface += PaintCard;
+            _card.PaintSurface += PaintGuard.Wrap("EventGallery.PaintCard", PaintCard);
             _facts = new SKCanvasView { InputTransparent = true };
-            _facts.PaintSurface += PaintFacts;
+            _facts.PaintSurface += PaintGuard.Wrap("EventGallery.PaintFacts", PaintFacts);
 
             _receive = Kit.Capsule("Receive", UiTokens.Green, primary: true, icon: "events");
             _receive.Clicked += (_, _) => Receive();

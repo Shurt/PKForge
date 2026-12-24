@@ -60,6 +60,11 @@ internal class CfruEngineSession : ISaveEngineSession
         _displayName = displayName;
     }
 
+    /// <summary>A session over a blank image no detector would take for a real save: the
+    /// host of one Bank record (<see cref="CfruEntity.Host"/>).</summary>
+    internal static CfruEngineSession Blank(CfruGameProfile profile, byte[] image, string? displayName) =>
+        new(image, displayName, profile with { Detect = _ => true });
+
     private ICfruGameData Game => _profile.Data;
 
     /// <summary>Boxes 0-18 in the stream, 19-21 in the raw region, then the profile's
@@ -239,7 +244,8 @@ internal class CfruEngineSession : ISaveEngineSession
             mon.Friendship,
             mon.PartyStats ?? Game.ComputeStats(mon),
             mon.CurrentHp,
-            Traits: look.Traits);
+            Traits: look.Traits,
+            MoveNames: HackNames.UnmappedMoves(moves, Game.MoveToNational, Game.MoveName));
 
         static EntityDetail Empty(int box, int slot) => new(box, slot, true, 0, string.Empty, 0, string.Empty, 0, 0, 0, 0, 0, 0, 0, 0, [0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0], false, 0, string.Empty);
     }
@@ -248,9 +254,12 @@ internal class CfruEngineSession : ISaveEngineSession
 
     public void ApplyEdit(int box, int slot, EntityEdit edit)
     {
+        edit = NameCharset.FitGen3Edit(edit); // charset first: a name the game cannot hold is refused, not emptied
         var mon = TryMon(box, slot) ?? throw new InvalidOperationException("Cannot edit an empty slot.");
         var location = box == -1 ? null : ResolveSlot(box, slot);
         var before = mon.Buffer.AsSpan(mon.Offset, mon.Size).ToArray();
+        var statsBefore = mon.Party ? Game.ComputeStats(mon) : null;
+        var speciesBefore = mon.Species;
 
         // Edits arrive in PKHeX ids (the editor echoes every field it was shown), so a
         // field writes only when it differs from the bridged current value, and then
@@ -308,8 +317,15 @@ internal class CfruEngineSession : ISaveEngineSession
         // party mirrors the live sector over the rotating backup copy, rewriting the file.
         if (mon.Buffer.AsSpan(mon.Offset, mon.Size).SequenceEqual(before))
             return;
+        // The party's stored stats follow a species, nature, IV or EV edit, as they follow a
+        // level edit: the game shows and battles with the stored ones.
+        if (statsBefore is not null && !Game.ComputeStats(mon).SequenceEqual(statsBefore))
+            RecomputePartyStats(mon);
         if (box == -1) CommitSection(PartySection);
         else CommitPc(location);
+        // A new species is registered in the Pokédex, seen and caught.
+        if (mon.Species != speciesBefore)
+            SetDexEntry(Game.NationalIdOf(mon.Species), true, true);
     }
 
     private void WriteOtName(RadicalRedMon mon, string value)
@@ -330,11 +346,14 @@ internal class CfruEngineSession : ISaveEngineSession
         }
     }
 
+    /// <summary>Where the party tail keeps each stat, in app order: Spe sits before SpA and SpD.</summary>
+    private static readonly int[] PartyStatOffsets = [0x58, 0x5A, 0x5C, 0x60, 0x62, 0x5E];
+
     private void RecomputePartyStats(RadicalRedMon mon)
     {
         var stats = Game.ComputeStats(mon);
         for (var i = 0; i < 6; i++)
-            BinaryPrimitives.WriteUInt16LittleEndian(mon.Buffer.AsSpan(mon.Offset + 0x58 + i * 2), (ushort)stats[i]);
+            BinaryPrimitives.WriteUInt16LittleEndian(mon.Buffer.AsSpan(mon.Offset + PartyStatOffsets[i]), (ushort)stats[i]);
         var current = Math.Min(mon.CurrentHp, stats[0]);
         BinaryPrimitives.WriteUInt16LittleEndian(mon.Buffer.AsSpan(mon.Offset + 0x56), (ushort)current);
     }
@@ -361,42 +380,9 @@ internal class CfruEngineSession : ISaveEngineSession
     /// </summary>
     internal void RerollPid(RadicalRedMon mon, int? nature = null, bool? shiny = null, int? gender = null, int? abilitySlot = null)
     {
-        var targetNature = nature is >= 0 and < 25 ? nature.Value : mon.Nature;
-        var wantShiny = shiny ?? mon.IsShiny;
-        var threshold = Game.GenderThreshold(mon.Species);
-        var targetGender = gender ?? Game.GenderOf(mon.Pid, mon.Species);
-        var keepAbility = !mon.HiddenAbility;
-        var targetAbilityBit = abilitySlot is { } slot ? (uint)(slot & 1) : mon.Pid & 1;
-        var otid = mon.Otid;
-        var rnd = Random.Shared;
-
-        for (var attempt = 0; attempt < 100_000; attempt++)
-        {
-            var low = (byte)rnd.Next(256);
-            if (threshold is not (0 or 254 or 255))
-            {
-                var isFemale = low < threshold;
-                if (isFemale != (targetGender == 1)) continue;
-            }
-            if (keepAbility && (low & 1) != targetAbilityBit) continue;
-
-            var free = (byte)rnd.Next(256);
-            var variant = (byte)rnd.Next(16); // PID bit 0 comes from the low byte, not here
-            var partial = (int)(otid & 0xFFFF) ^ (int)(otid >> 16) ^ low ^ (free << 8);
-            int hi;
-            if (wantShiny)
-                hi = (partial & 0xFFF0) | (variant & 0x0F);
-            else
-                hi = ((partial ^ 0x0010) & 0xFFF0) | (variant & 0x0F);
-
-            var pid = (uint)hi << 16 | (uint)free << 8 | low;
-            if (pid % 25 != (uint)targetNature) continue;
-
-            mon.Pid = pid;
-            return;
-        }
-
-        throw new InvalidOperationException("Could not solve a matching personality for this Pokémon.");
+        var gendered = gender ?? Game.GenderOf(mon.Pid, mon.Species);
+        mon.Pid = CfruPid.Solve(mon.Otid, nature is >= 0 and < 25 ? nature.Value : mon.Nature, shiny ?? mon.IsShiny,
+            Game.GenderThreshold(mon.Species), gendered == 1, mon.HiddenAbility ? null : abilitySlot ?? (int)(mon.Pid & 1));
     }
 
     // ── Copy / move / release ──
@@ -442,16 +428,33 @@ internal class CfruEngineSession : ISaveEngineSession
         source.Buffer.AsSpan(source.Offset, source.Size).CopyTo(sourceBytes);
         var sourceView = new RadicalRedMon(sourceBytes, 0, source.Party, Game);
 
+        if (fromBox == -1 && toBox == -1 && (uint)toSlot < (uint)PartyCount)
+        {
+            // Inside the party, onto another Pokémon: the two swap places, as in the games.
+            var from = _data.AsSpan(PartyBase + PartyOffset + fromSlot * PartyMonSize, PartyMonSize);
+            var to = _data.AsSpan(PartyBase + PartyOffset + toSlot * PartyMonSize, PartyMonSize);
+            var held = from.ToArray();
+            to.CopyTo(from);
+            held.CopyTo(to);
+            CommitSection(PartySection);
+            return;
+        }
+
         if (toBox == -1)
         {
             // Moving into the party appends, exactly like the games.
             if (PartyCount >= 6) throw new InvalidOperationException("The party is full.");
+            // An empty or unreadable box slot has no party form to build.
+            if (fromBox != -1 && !source.CanEnterParty)
+                throw new InvalidOperationException("That box slot holds no Pokémon that can join the party.");
             var party = PartyMon(PartyCount);
             CopyBetween(sourceView, party);
             BinaryPrimitives.WriteUInt32LittleEndian(_data.AsSpan(PartyBase + PartyCountOffset), (uint)(PartyCount + 1));
             if (fromBox == -1) CompactPartyFrom(fromSlot); // party-to-party: reorder in place
             else ClearSlot(fromBox, fromSlot);
             CommitSection(PartySection);
+            // The box slot it left is written too, or the file keeps it in both places.
+            if (fromBox != -1) CommitPc(ResolveSlot(fromBox, fromSlot));
             return;
         }
 
@@ -459,7 +462,11 @@ internal class CfruEngineSession : ISaveEngineSession
         var destination = PcMon(target);
         var destinationBytes = new byte[destination.Size];
         destination.Buffer.AsSpan(destination.Offset, destination.Size).CopyTo(destinationBytes);
-        var occupied = destination.LooksValid;
+        // Any non-empty occupant is a Pokémon to keep: LooksValid rejects EXP 0, which a
+        // level-1 Pokémon stores, and treating it as empty overwrote it.
+        var occupied = !destination.IsEmpty;
+        if (source.Party && occupied && !destination.CanEnterParty)
+            throw new InvalidOperationException("The Pokémon in that box slot cannot be read, so it cannot swap into the party.");
 
         // The source lands in the destination (converting formats when crossing the
         // party/PC boundary); the previous occupant, if any, lands back in the source.
@@ -502,6 +509,9 @@ internal class CfruEngineSession : ISaveEngineSession
     {
         if (box == -1)
         {
+            // An empty party slot has nothing to release: compacting from it would remove
+            // the last real member, or write a count of 0xFFFFFFFF on an empty party.
+            if ((uint)slot >= (uint)PartyCount) return;
             CompactPartyFrom(slot);
             CommitSection(PartySection);
             return;
@@ -529,60 +539,52 @@ internal class CfruEngineSession : ISaveEngineSession
         CommitPc(ResolveSlot(box, 0));
     }
 
-    /// <summary>Copies a mon between slots of either format; every field the compact
-    /// form shares is carried across the boundary, and crossing into the party
-    /// rebuilds the computed tail (level, stats, HP).</summary>
+    /// <summary>Copies a mon between slots exactly as the game moves it: the same form
+    /// takes every byte, a box takes the compact record (<see cref="CfruEntity.Compact"/>),
+    /// and the party rebuilds the computed tail like a withdrawal.</summary>
     private void CopyBetween(RadicalRedMon source, RadicalRedMon target)
     {
-        target.Buffer.AsSpan(target.Offset, target.Size).Clear();
-        target.Species = source.Species;
-        target.Pid = source.Pid;
-        target.Otid = source.Otid;
-        target.Nickname = source.Nickname;
-        target.Language = source.Language;
-        target.SanityFlags = source.SanityFlags;
-        target.Markings = source.Markings;
-        target.HeldItem = source.HeldItem;
-        target.Experience = source.Experience;
-        target.PpBonuses = source.PpBonuses;
-        target.Friendship = Math.Max(source.Friendship, 70);
-        target.Ball = source.Ball;
-        target.Moves = source.Moves;
-        target.EVs = source.EVs;
-        target.IVs = source.IVs;
-        target.HiddenAbility = source.HiddenAbility;
-        target.IsEgg = source.IsEgg;
-        target.Pokerus = source.Pokerus;
-        target.MetLocation = source.MetLocation;
-        target.MetInfo = source.MetInfo;
-        WriteOtName(target, source.OriginalTrainerName);
-        if (target.Party)
-        {
-            target.Buffer[target.Offset + 0x54] = (byte)source.Level;
-            RecomputePartyStats(target);
-        }
+        var from = source.Buffer.AsSpan(source.Offset, source.Size);
+        if (source.Party == target.Party)
+            from.CopyTo(target.Buffer.AsSpan(target.Offset, target.Size));
+        else if (!target.Party)
+            CfruEntity.Compact(from).CopyTo(target.Buffer.AsSpan(target.Offset, PcMonSize));
+        else
+            Withdraw(from, target);
+    }
+
+    /// <summary>A compact record into a party slot: every stored field, full PP
+    /// (<see cref="CfruEntity.Expand"/>), level from EXP, stats and full HP.</summary>
+    private void Withdraw(ReadOnlySpan<byte> compact, RadicalRedMon party)
+    {
+        CfruEntity.Expand(compact, party.Buffer.AsSpan(party.Offset, PartyMonSize), Game.MoveBasePp);
+        party.Buffer[party.Offset + 0x54] = (byte)Game.LevelForExperience(party.Species, party.Experience);
+        RecomputePartyStats(party);
+        BinaryPrimitives.WriteUInt16LittleEndian(party.Buffer.AsSpan(party.Offset + 0x56), (ushort)party.PartyStats![0]);
     }
 
     // ── Import / export ──
 
+    /// <summary>The entity format of this game's own Pokémon (PK3RR, PK3GSC).</summary>
+    internal string EntityFormat => _profile.EntityFormat;
+
     public bool ImportSlot(int box, int slot, byte[] fileBytes, string? format = null)
     {
-        var entity = EntityFormat.GetFromBytes(fileBytes);
+        if (CfruEntity.Recognize(format, fileBytes) is { } hack)
+            return CfruEntity.Arrive(fileBytes, hack, _profile.EntityFormat, out _) is { } record && ImportOwn(box, slot, record);
+        var entity = EntityBytes.Parse(fileBytes, format);
         if (entity is null || entity.Species == 0) return false;
-        if (entity is not PK3)
-        {
-            var converted = EntityConverter.ConvertToType(entity, typeof(PK3), out _) as PK3;
-            if (converted is null) return false;
-            entity = converted;
-        }
-        var pk3 = (PK3)entity;
+        if (CfruPk3.Source(entity) is not { } source) return false;
+        if (Landing(source, CfruHack.ByFormat(EntityFormat)!, out _) is not { } ids) return false;
 
         if (box == -1)
         {
             if (PartyCount >= 6) return false;
-            var party = PartyMon(PartyCount);
-            _data.AsSpan(party.Offset, PartyMonSize).Clear();
-            FromPk3(pk3, party);
+            // Built as a box record first, then withdrawn like the game does: the party
+            // tail (level, stats, current HP, PP) is computed, never left at zero.
+            var boxed = new RadicalRedMon(new byte[PcMonSize], 0, false, Game);
+            FromPkm(source, ids, boxed);
+            Withdraw(boxed.Buffer, PartyMon(PartyCount));
             BinaryPrimitives.WriteUInt32LittleEndian(_data.AsSpan(PartyBase + PartyCountOffset), (uint)(PartyCount + 1));
             CommitSection(PartySection);
             return true;
@@ -592,48 +594,84 @@ internal class CfruEngineSession : ISaveEngineSession
         if (location is null) return false;
         var target = PcMon(location.Value);
         target.Buffer.AsSpan(target.Offset, PcMonSize).Clear();
-        FromPk3(pk3, target);
+        FromPkm(source, ids, target);
         CommitPc(location);
         return true;
     }
 
-    private void FromPk3(PK3 pk3, RadicalRedMon target)
+    /// <summary>The hack ids <paramref name="pkm"/> lands with in this game, or null with the
+    /// reason one of its national ids has no counterpart in <paramref name="hack"/>'s tables.</summary>
+    internal static CfruPk3.Inbound? Landing(PKM pkm, CfruHack hack, out string? refusal, List<string>? adjustments = null) =>
+        CfruPk3.FromPkm(pkm, hack.Name, (national, form) => CfruForms.Find(hack, national, form),
+            hack.MoveFromNational, hack.ItemFromNational, hack.Abilities, ball => RadicalRedMon.TryStoreBall(ball, out var stored) ? stored : -1, out refusal, adjustments);
+
+    /// <summary>
+    /// A CFRU game reads nature, gender, shininess and ability slot from the PID alone. A
+    /// Generation 3 or 4 PID already says the same; a later one, or one whose parity picks the
+    /// other slot in the hack's table, is solved again for what the Pokémon shows.
+    /// </summary>
+    private void FitPid(PKM pkm, CfruPk3.Inbound ids, RadicalRedMon target)
     {
-        // A real .pk3 carries national ids; the hack's are the CFRU engine's own,
-        // so the species crosses by name and falls back to the raw id for hacks of
-        // hacks that store internal ids directly.
-        var species = ResolveImportSpecies(pk3.Species);
-        target.Species = species;
-        target.Pid = pk3.PID;
-        target.Otid = pk3.ID32;
-        target.Nickname = pk3.Nickname.Length > 0 ? pk3.Nickname : Game.SpeciesName(species);
-        target.Language = Math.Clamp(pk3.Language, 1, 5);
+        var nature = (int)pkm.StatAlignment;
+        int? gender = pkm.Gender is 0 or 1 ? pkm.Gender : null;
+        if (target.Nature == nature && target.IsShiny == pkm.IsShiny
+            && (ids.AbilitySlot is not { } slot || (target.Pid & 1) == slot)
+            && (gender is null || Game.GenderOf(target.Pid, target.Species) == gender))
+            return;
+        RerollPid(target, nature, pkm.IsShiny, gender, ids.AbilitySlot);
+    }
+
+    private void FromPkm(PKM pkm, CfruPk3.Inbound ids, RadicalRedMon target)
+    {
+        target.Species = ids.Species;
+        target.Pid = pkm.PID;
+        target.Otid = pkm.ID32;
+        target.Nickname = pkm.Nickname.Length > 0 ? pkm.Nickname : Game.SpeciesName(ids.Species);
+        target.Language = Math.Clamp(pkm.Language, 1, 5);
         target.SanityFlags = 2; // hasSpecies
-        target.HeldItem = pk3.HeldItem;
-        target.Experience = Math.Max(pk3.EXP, 1u);
-        target.Moves = [pk3.Move1, pk3.Move2, pk3.Move3, pk3.Move4];
+        target.HeldItem = ids.HeldItem;
+        target.Experience = Math.Max(pkm.EXP, 1u);
+        target.Moves = ids.Moves;
         Span<int> ivs = stackalloc int[6]; // PKHeX order: HP, Atk, Def, Spe, SpA, SpD
-        pk3.GetIVs(ivs);
+        pkm.GetIVs(ivs);
         target.IVs = [ivs[0], ivs[1], ivs[2], ivs[4], ivs[5], ivs[3]]; // -> app order HP, Atk, Def, SpA, SpD, Spe
-        target.EVs = [pk3.EV_HP, pk3.EV_ATK, pk3.EV_DEF, pk3.EV_SPA, pk3.EV_SPD, pk3.EV_SPE];
-        target.Ball = 3; // Gen 3 mons store no ball
-        target.HiddenAbility = false;
-        target.IsEgg = pk3.IsEgg;
+        target.EVs = [pkm.EV_HP, pkm.EV_ATK, pkm.EV_DEF, pkm.EV_SPA, pkm.EV_SPD, pkm.EV_SPE];
+        target.Ball = ids.Ball;
+        target.HiddenAbility = ids.HiddenAbility;
+        target.IsEgg = pkm.IsEgg;
         target.Friendship = 70;
-        target.MetLocation = pk3.MetLocation;
-        target.MetInfo = pk3.MetLevel & 0x7F; // origin-game bits are not portable
-        WriteOtName(target, pk3.OriginalTrainerName);
+        // A later generation's met location indexes another region's map table.
+        target.MetLocation = pkm.Format == 3 ? pkm.MetLocation : CfruCrossing.InGameTradeLocation;
+        target.MetInfo = pkm.MetLevel & 0x7F; // origin-game bits are not portable
+        WriteOtName(target, pkm.OriginalTrainerName);
+        FitPid(pkm, ids, target);
         if (target.Party)
         {
             target.Buffer[target.Offset + 0x54] = (byte)target.Level;
         }
     }
 
-    private int ResolveImportSpecies(int stored)
+    /// <summary>Lands this game's own export (<see cref="CfruEntity"/>) as it is: a box
+    /// takes the compact record verbatim, the party rebuilds its tail like a withdrawal.</summary>
+    private bool ImportOwn(int box, int slot, byte[] compact)
     {
-        var species = GameInfo.GetStrings("en").specieslist;
-        var byName = stored > 0 && stored < species.Length ? Game.SpeciesIdByName(species[stored]) : 0;
-        return byName > 0 ? byName : Math.Min(stored, Game.MaxSpeciesId);
+        if (compact.Length != PcMonSize) return false;
+        if (!new RadicalRedMon(compact.ToArray(), 0, false, Game).LooksValid) return false;
+
+        if (box == -1)
+        {
+            if (PartyCount >= 6) return false;
+            Withdraw(compact, PartyMon(PartyCount));
+            BinaryPrimitives.WriteUInt32LittleEndian(_data.AsSpan(PartyBase + PartyCountOffset), (uint)(PartyCount + 1));
+            CommitSection(PartySection);
+            return true;
+        }
+
+        var location = ResolveSlot(box, slot);
+        if (location is null) return false;
+        compact.CopyTo(BufferOf(location.Value).AsSpan(location.Value.Offset, PcMonSize));
+        CommitPc(location);
+        return true;
     }
 
     public SlotExport ExportSlot(int box, int slot)
@@ -642,33 +680,51 @@ internal class CfruEngineSession : ISaveEngineSession
         if (mon is null || !mon.LooksValid)
             throw new InvalidOperationException("That slot is empty.");
 
-        // The .pk3 keeps the hack's internal species id (clamped to the table) so a
-        // round trip through PKForge is lossless; stock tools read national ids only.
-        var pk3 = new PK3
-        {
-            Species = (ushort)Math.Min(mon.Species, Game.MaxSpeciesId),
-            PID = mon.Pid,
-            ID32 = mon.Otid,
-            Nickname = mon.Nickname,
-            IsNicknamed = true,
-            HeldItem = (ushort)mon.HeldItem,
-            EXP = mon.Experience,
-            Move1 = (ushort)mon.Moves[0],
-            Move2 = (ushort)mon.Moves[1],
-            Move3 = (ushort)mon.Moves[2],
-            Move4 = (ushort)mon.Moves[3],
-            OriginalTrainerName = mon.OriginalTrainerName,
-            Language = (int)LanguageID.English,
-            Version = GameVersion.FR,
-        };
+        // The compact record the game boxes, so the Bank holds every byte the game does.
+        var bytes = mon.Party
+            ? CfruEntity.Compact(mon.Buffer.AsSpan(mon.Offset, PartyMonSize))
+            : mon.Buffer.AsSpan(mon.Offset, PcMonSize).ToArray();
+        return new SlotExport(bytes, $"{Game.SpeciesName(mon.Species)}.{_profile.EntityFormat.ToLowerInvariant()}", _profile.EntityFormat);
+    }
+
+    /// <summary>The Bank's facts for an exported mon, read through its own game's tables.</summary>
+    internal static BankEntryInfo Describe(RadicalRedMon mon, string format, string sourceName)
+    {
+        var (national, form, traits) = LookOf(mon);
+        return new BankEntryInfo(national, form, mon.IsShiny, mon.Nickname, mon.Level, 3, sourceName, format,
+            HeldItemId(mon), traits);
+    }
+
+    /// <summary>
+    /// The PK3 another game imports: every id bridged to its national twin through the hack's
+    /// tables, none of the CFRU-only fields (only the export's own game reads the exact
+    /// record). Null with the reason when an id has no Generation 3 counterpart.
+    /// </summary>
+    internal static PK3? ToPk3(RadicalRedMon mon, out string? refusal, List<string>? adjustments = null)
+    {
+        var data = mon.Data;
+        var national = data.NationalIdOf(mon.Species);
+        var moves = mon.Moves;
+        var pk3 = CfruPk3.ToPk3(new CfruPk3.Outbound(
+            data.SpeciesName(mon.Species), national, data.SpeciesFromNational(national) == mon.Species, mon.Pid,
+            [.. moves.Select(move => (move, data.MoveToNational(move), data.MoveName(move)))],
+            mon.HeldItem, data.ItemToNational(mon.HeldItem), data.ItemName(mon.HeldItem),
+            mon.HiddenAbility, data.ActiveAbility(mon), mon.DisplayBall), out refusal, adjustments);
+        if (pk3 is null) return null;
+        pk3.ID32 = mon.Otid;
+        pk3.Nickname = mon.Nickname;
+        pk3.IsNicknamed = true;
+        pk3.EXP = mon.Experience;
+        pk3.OriginalTrainerName = mon.OriginalTrainerName;
+        pk3.Language = (int)LanguageID.English;
+        if (!CfruTraveler.IsNicknamed(mon.Nickname, data.SpeciesName(mon.Species), national)) pk3.ClearNickname();
+        pk3.Version = GameVersion.FR;
         var ivs = mon.IVs;
         pk3.SetIVs([ivs[0], ivs[1], ivs[2], ivs[5], ivs[3], ivs[4]]); // storage -> PKHeX order
-        pk3.SetEVs([mon.EVs[0], mon.EVs[1], mon.EVs[2], mon.EVs[5], mon.EVs[4], mon.EVs[3]]);
+        pk3.SetEVs([mon.EVs[0], mon.EVs[1], mon.EVs[2], mon.EVs[5], mon.EVs[3], mon.EVs[4]]);
         // The egg flag stays cleared: PKHeX's PK3.IsEgg setter rewrites nickname and language.
         pk3.RefreshChecksum();
-        var bytes = new byte[pk3.SIZE_PARTY];
-        pk3.WriteDecryptedDataParty(bytes);
-        return new SlotExport(bytes, $"{Game.SpeciesName(mon.Species)}.pk3");
+        return pk3;
     }
 
     // ── Generation ──
@@ -726,6 +782,9 @@ internal class CfruEngineSession : ISaveEngineSession
         mon.IVs = [31, 31, 31, 31, 31, 31];
         mon.Ball = ball is { } wanted && RadicalRedMon.TryStoreBall(wanted, out var cfru) ? cfru : 3;
         WriteOtName(mon, trainer.Name.Length > 0 ? trainer.Name : "PKForge");
+        // A caught Pokémon carries its species name as its nickname, padded with terminators.
+        mon.Buffer.AsSpan(mon.Offset + 8, 10).Fill(0xFF);
+        mon.Nickname = Game.SpeciesName(species);
 
         if (nature is { } wantedNature)
             RerollPid(mon, nature: wantedNature);
@@ -734,6 +793,8 @@ internal class CfruEngineSession : ISaveEngineSession
 
         if (box == -1)
         {
+            if (PartyCount >= 6)
+                return new GenerationOutcome(false, "The party is full.");
             var party = PartyMon(PartyCount);
             CopyBetween(mon, party);
             BinaryPrimitives.WriteUInt32LittleEndian(_data.AsSpan(PartyBase + PartyCountOffset), (uint)(PartyCount + 1));
@@ -805,6 +866,8 @@ internal class CfruEngineSession : ISaveEngineSession
         CommitSection(PartySection);
     }
 
+    public bool IsDexSpecies(int nationalSpecies) => Game.DexNumberOf(nationalSpecies) is >= 1 and <= DexCapacity;
+
     public DexProgress GetDexProgress() => new(CountDexBits(DexSeenOffset), CountDexBits(DexCaughtOffset), DexCapacity);
 
     private bool IsDexBitSet(int baseOffset, int dexNumber)
@@ -833,21 +896,21 @@ internal class CfruEngineSession : ISaveEngineSession
 
     /// <summary>The grid's held-item flag: the bridged national id, or -1 when the ROM item has
     /// no national twin (it still "holds something").</summary>
-    private int HeldItemId(RadicalRedMon mon) =>
-        mon.HeldItem == 0 ? 0 : Game.ItemToNational(mon.HeldItem) is > 0 and var national ? national : -1;
+    private static int HeldItemId(RadicalRedMon mon) =>
+        mon.HeldItem == 0 ? 0 : mon.Data.ItemToNational(mon.HeldItem) is > 0 and var national ? national : -1;
 
     /// <summary>Species, form and sprite traits of a mon, the form recovered from the hack's species name.</summary>
-    private (int National, int Form, SpriteTraits Traits) LookOf(RadicalRedMon mon)
+    private static (int National, int Form, SpriteTraits Traits) LookOf(RadicalRedMon mon)
     {
-        var national = Game.NationalIdOf(mon.Species);
-        var (form, traits) = RomhackForms.Resolve(national, Game.SpeciesName(mon.Species));
-        return (national, form, traits with { Female = Game.GenderOf(mon.Pid, mon.Species) == 1 });
+        var national = mon.Data.NationalIdOf(mon.Species);
+        var (form, traits) = RomhackForms.Resolve(national, mon.Data.SpeciesName(mon.Species));
+        return (national, form, traits with { Female = mon.Data.GenderOf(mon.Pid, mon.Species) == 1 });
     }
 
     private SlotSummary SlotOf(int box, int slot, RadicalRedMon mon)
     {
         var (national, form, traits) = LookOf(mon);
-        return new SlotSummary(box, slot, national, mon.Nickname, mon.IsShiny, true, form, HeldItem: HeldItemId(mon), Traits: traits);
+        return new SlotSummary(box, slot, national, mon.Nickname, mon.IsShiny, true, form, mon.IsEgg, HeldItemId(mon), traits);
     }
 
     private SaveSnapshot BuildSnapshot(string? displayName)
@@ -878,6 +941,10 @@ internal class CfruEngineSession : ISaveEngineSession
         return SramPadding.Restore(_data, _originalBytes);
     }
 
+    public bool StoresAnyAbility => false;
+
+    public bool StoresMove(int move) => move == 0 || (move > 0 && Game.MoveFromNational(move) > 0);
+
     public IReadOnlyList<int> GetAbilityChoices(int species, int form)
     {
         // Species arrives as a national id (the UI's picker space).
@@ -894,8 +961,13 @@ internal class CfruEngineSession : ISaveEngineSession
         var names = new string[Game.MaxItemId + 1];
         for (var id = 0; id < names.Length; id++)
             names[id] = Game.ItemName(id);
-        return names;
+        return HackNames.WithNoItem(names);
     }
+
+    private string[]? _heldItemNames;
+
+    /// <summary>Held items are bridged to PKHeX's ids (ReadEntity, slot summaries); the bag keeps the ROM's.</summary>
+    public IReadOnlyList<string> GetHeldItemNames() => _heldItemNames ??= HackNames.NationalItems(Game.ItemFromNational);
 
     public IReadOnlyList<string> GetFormChoices(int species) => [""];
     public IReadOnlyList<int> GetSpeciesTypes(int species) => Game.TypesOf(species);
@@ -994,6 +1066,7 @@ internal class CfruEngineSession : ISaveEngineSession
         throw NotYet("The batch editor");
     public int BatchApplySlots(IReadOnlyList<(int Box, int Slot)> slots, IReadOnlyList<string> instructions) =>
         throw NotYet("The batch editor");
+    public bool CanArrangeBoxes => false;
     public void SwapBoxes(int a, int b) => throw NotYet("Box swapping");
     public void DeleteBox(int box) => throw NotYet("Box management");
 
@@ -1057,6 +1130,19 @@ internal class CfruEngineSession : ISaveEngineSession
         if (layout.Name is null) return 0;
 
         var items = ReadPouch(layout);
+        var key = (ushort)SecurityKey;
+        // The run is rewritten from what was read. An item-shaped entry past the readable
+        // prefix (an id the table does not know, or a count out of range, stops the
+        // reader) would be erased by that rewrite, so the edit is refused instead.
+        var readable = items.Count;
+        for (var slot = readable; slot < layout.Capacity; slot++)
+        {
+            var offset = BagFileOffset(layout.Offset + slot * 4);
+            if (BinaryPrimitives.ReadUInt16LittleEndian(_data.AsSpan(offset)) != 0
+                && (ushort)(BinaryPrimitives.ReadUInt16LittleEndian(_data.AsSpan(offset + 2)) ^ key) != 0)
+                throw new InvalidOperationException(
+                    $"The {layout.Name} pocket holds an entry PKForge cannot read; editing it would erase the entries after it.");
+        }
         var index = items.FindIndex(item => item.Id == itemId);
         if (count <= 0)
         {
@@ -1073,11 +1159,10 @@ internal class CfruEngineSession : ISaveEngineSession
             items.Add(new BagItem(itemId, Math.Min(count, 999)));
         }
 
-        // Rebuild the whole run — entries, then zeroed slack — so no stale slot
-        // survives a removal, then mirror section 13 so the parasite's bag tail is
-        // identical in every rotating copy the console might load next.
-        var key = (ushort)SecurityKey;
-        for (var slot = 0; slot < layout.Capacity; slot++)
+        // Rebuild the list — entries, then the slot a removal freed — then mirror
+        // section 13 so the parasite's bag tail is identical in every rotating copy the
+        // console might load next. Slack past the list is left as found.
+        for (var slot = 0; slot < Math.Max(items.Count, readable); slot++)
         {
             var offset = BagFileOffset(layout.Offset + slot * 4);
             if (slot < items.Count)
@@ -1103,6 +1188,9 @@ internal class CfruEngineSession : ISaveEngineSession
     public DaycareWithdrawal WithdrawDaycareToFirstEmptyBox(int facility, int slot) => throw NotYet("The Day Care");
     public bool SupportsLegalFashionUnlock => false;
     public void UnlockAllLegalFashion() { }
+    public bool SupportsStylePoints => false;
+    public int GetStylePoints() => 0;
+    public void SetStylePoints(int value) { }
     public MysteryGiftInbox GetMysteryGiftInbox() => new(false, []);
     public TrainerRecordsInfo GetTrainerRecords() => new(false, []);
     public TrainerStats GetTrainerStats() => new(false, 0, 0, 0, false, 0, 0, false, 0, 0);

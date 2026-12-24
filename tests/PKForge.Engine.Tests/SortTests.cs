@@ -81,6 +81,21 @@ public sealed class SortTests
     }
 
     [Fact]
+    public void OldestFirstPutsTheEarliestMetDateFirst()
+    {
+        using var session = Open();
+        session.SortBoxes(Domain.SortCriteria.AgeOldest, null);
+        var dates = Enumerable.Range(0, 32).SelectMany(box => Enumerable.Range(0, 30).Select(slot => (box, slot)))
+            .Where(place => !session.ReadEntity(place.box, place.slot).IsEmpty)
+            .Select(place => session.GetMetInfo(place.box, place.slot).MetDate)
+            .ToList();
+        var dated = dates.TakeWhile(date => date.Length > 0).ToList();
+        Assert.True(dated.Distinct().Count() > 1, string.Join(",", dates.Distinct()));
+        Assert.Equal(dated.Order(StringComparer.Ordinal).ToList(), dated);
+        Assert.All(dates.Skip(dated.Count), date => Assert.Equal(string.Empty, date)); // undated ones last
+    }
+
+    [Fact]
     public void GlobalSortKeepsEveryMon()
     {
         using var session = Open();
@@ -105,6 +120,7 @@ public sealed class SortTests
     [InlineData(Domain.SortCriteria.Type)]
     [InlineData(Domain.SortCriteria.AgeOldest)]
     [InlineData(Domain.SortCriteria.ShinyFirst)]
+    [InlineData(Domain.SortCriteria.OriginalTrainer)]
     public void GlobalSortPreservesEverySpeciesAndForm(Domain.SortCriteria criteria)
     {
         using var session = Open();
@@ -152,5 +168,29 @@ public sealed class SortTests
         session.SortBoxes(Domain.SortCriteria.LevelDesc, [0], reverse: true);
         var levels = ReadBox(session, 0, 30).Select(m => m.Level).ToList();
         Assert.Equal(levels.OrderBy(l => l).ToList(), levels);
+    }
+
+    [Theory]
+    [InlineData(Domain.SortCriteria.DexNumber, false)]
+    [InlineData(Domain.SortCriteria.Alphabetical, true)]
+    [InlineData(Domain.SortCriteria.LevelDesc, false)]
+    [InlineData(Domain.SortCriteria.IvTotalDesc, false)]
+    [InlineData(Domain.SortCriteria.Type, false)]
+    [InlineData(Domain.SortCriteria.AgeOldest, false)]
+    [InlineData(Domain.SortCriteria.ShinyFirst, true)]
+    [InlineData(Domain.SortCriteria.OriginalTrainer, false)]
+    public void PreviewIsExactlyWhatTheSortWrites(Domain.SortCriteria criteria, bool reverse)
+    {
+        using var session = Open();
+        IReadOnlyList<int> boxes = [0, 1, 2];
+        var preview = session.PreviewSortOrder(criteria, boxes, reverse);
+        var expected = preview.Select(p => session.ReadEntity(p.Box, p.Slot)).Select(d => (d.Species, d.Form, d.Level, d.Nickname)).ToList();
+
+        var placed = session.SortBoxes(criteria, boxes, reverse);
+        var actual = boxes.SelectMany(box => Enumerable.Range(0, 30).Select(slot => session.ReadEntity(box, slot)))
+            .Where(d => !d.IsEmpty).Select(d => (d.Species, d.Form, d.Level, d.Nickname)).ToList();
+
+        Assert.Equal(placed, preview.Count);
+        Assert.Equal(expected, actual);
     }
 }

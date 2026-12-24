@@ -308,7 +308,7 @@ public sealed class AndroidEmulatorScanner(ISaveEngine engine) : IIncrementalEmu
             var description = engine.TryDescribe(bytes, child.Name);
             if (description is null)
             {
-                state.Trace("PARSER REJECTED: ISaveEngine.TryDescribe returned null");
+                state.Trace($"PARSER REJECTED: {engine.DescribeRejection(bytes) ?? "ISaveEngine.TryDescribe returned null"}");
                 // Remembering a rejection keeps big RetroArch folders fast. A 3DS or Switch save
                 // is one known file per game: always re-read it, so a read that caught the
                 // emulator mid-write does not hide the game until the file changes again.
@@ -505,18 +505,25 @@ public sealed class AndroidEmulatorScanner(ISaveEngine engine) : IIncrementalEmu
             DocumentsContract.Document.ColumnMimeType,
             DocumentsContract.Document.ColumnLastModified,
         ];
-        using var cursor = Platform.AppContext.ContentResolver?.Query(childrenUri, projection, null, null, null);
+        var cursor = Platform.AppContext.ContentResolver?.Query(childrenUri, projection, null, null, null);
         if (cursor is null) return results;
 
-        while (cursor.MoveToNext())
+        try
         {
-            var docId = cursor.GetString(0);
-            var name = cursor.GetString(1);
-            if (docId is null || name is null) continue;
-            var isDirectory = cursor.GetString(2) == DocumentsContract.Document.MimeTypeDir;
-            var modifiedMs = cursor.GetLong(3);
-            results.Add(new ChildDocument(docId, name, isDirectory,
-                modifiedMs > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(modifiedMs) : null));
+            while (cursor.MoveToNext())
+            {
+                var docId = cursor.GetString(0);
+                var name = cursor.GetString(1);
+                if (docId is null || name is null) continue;
+                var isDirectory = cursor.GetString(2) == DocumentsContract.Document.MimeTypeDir;
+                var modifiedMs = cursor.GetLong(3);
+                results.Add(new ChildDocument(docId, name, isDirectory,
+                    modifiedMs > 0 ? DateTimeOffset.FromUnixTimeMilliseconds(modifiedMs) : null));
+            }
+        }
+        finally
+        {
+            ContentCursors.Release(cursor);
         }
         return results;
     }
