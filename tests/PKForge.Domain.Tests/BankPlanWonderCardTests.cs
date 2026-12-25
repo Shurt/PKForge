@@ -23,6 +23,19 @@ public sealed class BankPlanWonderCardTests
     }
 
     [Fact]
+    public void BankPlanShortcutShowsReferencedJapaneseCardEvenWhenEnglishExists()
+    {
+        const string japanese = "Wondercards/JPN/0525 XY - Diancie (JPN).wc6";
+        var profile = new EventGiftSaveProfile(6, 1, "X");
+        var entries = Entries(profile, Gift(0, SetDiancie, 525, 719, 6, 2), Gift(1, japanese, 525, 719, 6, 1));
+        var plan = Plan([Reference(6, japanese, "525", "X / Y")]);
+
+        var page = WonderCardAlbum.Query(entries, WonderCardAlbum.DefaultQuery(entries, bankPlanOnly: true), profile, plan);
+
+        Assert.Equal(1, Assert.Single(page.Items).Gift.Id);
+    }
+
+    [Fact]
     public void BankPlanMatchesTheExactReferencedVariantBeforeCollapsing()
     {
         var profile = new EventGiftSaveProfile(6, 2, "Pokemon X");

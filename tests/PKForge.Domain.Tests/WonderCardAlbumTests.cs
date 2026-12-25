@@ -213,7 +213,30 @@ public sealed class WonderCardAlbumTests
         Gift(4, "Manaphy Egg", 490, "Wondercards/JPN/001 DP - TRU Manaphy (JPN).wc4", 1, level: 1));
 
     [Fact]
-    public void DefaultQueryShowsEverythingNewestFirstGroupedByYear()
+    public void AlbumOpensOnEnglishPokemonAndItemsAndCanShowEveryLanguage()
+    {
+        var shelf = Shelf();
+        var query = WonderCardAlbum.DefaultQuery(shelf);
+        var page = WonderCardAlbum.Query(shelf, query, EnglishSave);
+
+        Assert.Equal("ENG", query.Language);
+        Assert.Equal(4, page.Items.Count);
+        Assert.All(page.Items, e => Assert.Equal("ENG", e.LanguageTag));
+        Assert.Equal(5, WonderCardAlbum.Query(shelf, query with { Language = null }, EnglishSave).Items.Count);
+    }
+
+    [Fact]
+    public void AlbumWithoutEnglishCardsStillShowsAvailableGifts()
+    {
+        var shelf = Entries(Gift(1, "Manaphy", 490, language: 1), Gift(2, "Gift for every language"));
+        var query = WonderCardAlbum.DefaultQuery(shelf);
+
+        Assert.Null(query.Language);
+        Assert.Equal(2, WonderCardAlbum.Query(shelf, query, EnglishSave).Items.Count);
+    }
+
+    [Fact]
+    public void UnfilteredQueryShowsEverythingNewestFirstGroupedByYear()
     {
         var page = WonderCardAlbum.Query(Shelf(), new WonderCardQuery(), EnglishSave);
 

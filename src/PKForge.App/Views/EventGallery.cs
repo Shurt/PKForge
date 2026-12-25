@@ -512,6 +512,9 @@ public static class EventGallery
     {
         private const float RowH = 46f, HeaderH = 24f, RowGap = 3f, ListPad = 5f;
 
+        // Receiving closes the album. Keep the language choice, including "Any", for this open save.
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<ISaveEngineSession, WonderCardQuery> OpeningQueries = new();
+
         private readonly TaskCompletionSource<WonderCardEntry?> _result = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly AlbumContext _ctx;
         private IReadOnlyList<WonderCardEntry> _all;
@@ -631,7 +634,9 @@ public static class EventGallery
             Grid.SetRowSpan(_overlay, Math.Max(1, host.RowDefinitions.Count));
             Grid.SetColumnSpan(_overlay, Math.Max(1, host.ColumnDefinitions.Count));
 
-            _query = WonderCardAlbum.DefaultQuery(entries) with { BankPlanOnly = ctx.BankPlanTarget is not null };
+            _query = ctx.BankPlanTarget is not null
+                ? WonderCardAlbum.DefaultQuery(entries, bankPlanOnly: true)
+                : OpeningQueries.GetValue(ctx.Session, _ => WonderCardAlbum.DefaultQuery(entries));
             Requery(keep: null);
             _router?.Push(this);
             Kit.AnimateIn(window);
@@ -797,6 +802,8 @@ public static class EventGallery
 
         private void Set(WonderCardQuery query)
         {
+            if (_ctx.BankPlanTarget is null && query.Language != _query.Language)
+                OpeningQueries.AddOrUpdate(_ctx.Session, WonderCardAlbum.DefaultQuery(_all) with { Language = query.Language });
             _query = query;
             Requery(keep: Current);
         }
