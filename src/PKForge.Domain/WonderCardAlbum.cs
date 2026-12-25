@@ -325,11 +325,13 @@ public static class WonderCardAlbum
         return result;
     }
 
-    /// <summary>The album's opening query for these cards: grouped by year when most cards
-    /// carry a date, else by game when the gallery names several (Gen 4 cards print no date),
-    /// else by event series.</summary>
-    public static WonderCardQuery DefaultQuery(IReadOnlyList<WonderCardEntry> entries) => new()
+    /// <summary>Open on English cards when available. A Bank Plan shortcut must show
+    /// its exact references regardless of language. Group by year when most cards are
+    /// dated, otherwise by game or event series.</summary>
+    public static WonderCardQuery DefaultQuery(IReadOnlyList<WonderCardEntry> entries, bool bankPlanOnly = false) => new()
     {
+        BankPlanOnly = bankPlanOnly,
+        Language = !bankPlanOnly && entries.Any(e => e.LanguageTag == "ENG") ? "ENG" : null,
         Grouping = entries.Count(e => e.Year is not null) * 2 >= entries.Count ? WonderCardGrouping.Year
             : entries.Select(e => e.Source?.Games).Where(g => !string.IsNullOrEmpty(g)).Distinct().Skip(1).Any() ? WonderCardGrouping.Games
             : WonderCardGrouping.Series,
